@@ -10,7 +10,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleGetInfoString</key>
-        <string>@PINK2_VERSION@ Riley's Revenge, Copyright © 2016-2021 The Pinkcoin developers</string>
+        <string>@PINK2_VERSION@ Riley's Revenge, Copyright © 2016-2026 The Pinkcoin developers</string>
 	<key>CFBundleShortVersionString</key>
         <string>@PINK2_VERSION@</string>
 	<key>CFBundleVersion</key>

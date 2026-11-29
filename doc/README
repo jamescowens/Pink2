@@ -1,6 +1,6 @@
 Pinkcoin
 
-Copyright (c) 2016-2017 Pinkcoin Developers
+Copyright (c) 2016-2026 Pinkcoin Developers
 Copyright (c) 2015 Genstake Developers
 Copyright (c) 2014 Jumbucks Developers
 Copyright (c) 2014 BlackCoin Developers
