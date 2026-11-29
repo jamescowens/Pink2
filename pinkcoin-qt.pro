@@ -275,6 +275,7 @@ HEADERS += src/qt/bitcoingui.h \
     src/main.h \
     src/miner.h \
     src/net.h \
+    src/ecdsasig.h \
     src/key.h \
     src/db.h \
     src/txdb.h \
@@ -353,6 +354,7 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/smessage.cpp \
     src/util.cpp \
     src/netbase.cpp \
+    src/ecdsasig.cpp \
     src/key.cpp \
     src/script.cpp \
     src/main.cpp \
