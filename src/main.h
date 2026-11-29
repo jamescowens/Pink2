@@ -1630,6 +1630,13 @@ public:
         return (mapTx.count(hash) != 0);
     }
 
+    // Whether a pooled transaction spends outpoint.
+    bool isSpent(const COutPoint& outpoint) const
+    {
+        LOCK(cs);
+        return (mapNextTx.count(outpoint) != 0);
+    }
+
     bool lookup(uint256 hash, CTransaction& result) const
     {
         LOCK(cs);

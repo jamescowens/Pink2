@@ -474,7 +474,8 @@ void CWallet::WalletUpdateSpent(const CTransaction &tx, bool fBlock)
 
             BOOST_FOREACH(const CTxOut& txout, tx.vout)
             {
-                if (IsMine(txout))
+                // An output a pooled transaction spends stays spent.
+                if (IsMine(txout) && !mempool.isSpent(COutPoint(hash, &txout - &tx.vout[0])))
                 {
                     wtx.MarkUnspent(&txout - &tx.vout[0]);
                     wtx.WriteToDisk();
@@ -3599,15 +3600,17 @@ void CWallet::FixSpentCoins(int& nMismatchFound, int64_t& nBalanceInQuestion, in
 		// presstab HyperStake
 		// This finds and deletes transactions that were never accepted by the network
 		// needs to be located above the readtxindex code or else it will not be triggered
-		if(!pcoin->IsConfirmedInMainChain() && (GetAdjustedTime() - pcoin->GetTxTime()) > (60*10)) //give the tx 10 minutes before considering it failed
+		// A transaction in the memory pool was accepted, however long it waits.
+		if(!pcoin->IsConfirmedInMainChain() && !mempool.exists(hash) && (GetAdjustedTime() - pcoin->GetTxTime()) > (60*10)) //give the tx 10 minutes before considering it failed
         {
            nOrphansFound++;
+           printf("FixSpentCoins %s rejected transaction %s\n", fCheckOnly ? "found" : "removed", hash.ToString().c_str());
            if (!fCheckOnly)
            {
              EraseFromWallet(hash);
              NotifyTransactionChanged(this, hash, CT_DELETED);
+             continue;
            }
-           printf("FixSpentCoins %s rejected transaction %s\n", fCheckOnly ? "found" : "removed", hash.ToString().c_str());
         }
 		
         // Find the corresponding transaction index
@@ -3618,7 +3621,8 @@ void CWallet::FixSpentCoins(int& nMismatchFound, int64_t& nBalanceInQuestion, in
         for (unsigned int n=0; n < pcoin->vout.size(); n++)
         {
             bool fUpdated = false;
-            if (IsMine(pcoin->vout[n]) && pcoin->IsSpent(n) && (txindex.vSpent.size() <= n || txindex.vSpent[n].IsNull()) && (GetAdjustedTime() - pcoin->GetTxTime()) > (60*10))
+            // An output a pooled transaction spends is not lost.
+            if (IsMine(pcoin->vout[n]) && pcoin->IsSpent(n) && (txindex.vSpent.size() <= n || txindex.vSpent[n].IsNull()) && !mempool.isSpent(COutPoint(hash, n)) && (GetAdjustedTime() - pcoin->GetTxTime()) > (60*10))
             {
                 printf("FixSpentCoins found lost coin %spink %s[%d], %s\n",
                     FormatMoney(pcoin->vout[n].nValue).c_str(), hash.ToString().c_str(), n, fCheckOnly? "repair not attempted" : "repairing");
