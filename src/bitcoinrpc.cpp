@@ -463,11 +463,30 @@ static string HTTPReply(int nStatus, const string& strMsg, bool keepalive)
         strMsg.c_str());
 }
 
+// Read one line of at most MAX_HTTP_LINE_LENGTH characters into str, without
+// the newline. Returns 1 for a line, 0 at the end of the stream (str holds any
+// partial line), or -1 for a longer line.
+static int ReadHTTPLine(std::basic_istream<char>& stream, string& str)
+{
+    str.clear();
+    char c;
+    while (stream.get(c))
+    {
+        if (c == '\n')
+            return 1;
+        if (str.size() >= MAX_HTTP_LINE_LENGTH)
+            return -1;
+        str += c;
+    }
+    return 0;
+}
+
 bool ReadHTTPRequestLine(std::basic_istream<char>& stream, int &proto,
                          string& http_method, string& http_uri)
 {
     string str;
-    getline(stream, str);
+    if (ReadHTTPLine(stream, str) < 0)
+        return false;
 
     // HTTP request line is space-delimited
     vector<string> vWords;
@@ -501,7 +520,8 @@ bool ReadHTTPRequestLine(std::basic_istream<char>& stream, int &proto,
 int ReadHTTPStatus(std::basic_istream<char>& stream, int &proto)
 {
     string str;
-    getline(stream, str);
+    if (ReadHTTPLine(stream, str) < 0)
+        return HTTP_INTERNAL_SERVER_ERROR;
     vector<string> vWords;
     boost::split(vWords, str, boost::is_any_of(" "));
     if (vWords.size() < 2)
@@ -513,15 +533,21 @@ int ReadHTTPStatus(std::basic_istream<char>& stream, int &proto)
     return atoi(vWords[1].c_str());
 }
 
+// Returns the Content-Length, or -1 for a line longer than MAX_HTTP_LINE_LENGTH
+// or more than MAX_HTTP_HEADERS header lines.
 int ReadHTTPHeaders(std::basic_istream<char>& stream, map<string, string>& mapHeadersRet)
 {
     int nLen = 0;
+    int nHeaders = 0;
     while (true)
     {
         string str;
-        std::getline(stream, str);
+        if (ReadHTTPLine(stream, str) < 0)
+            return -1;
         if (str.empty() || str == "\r")
             break;
+        if (++nHeaders > MAX_HTTP_HEADERS)
+            return -1;
         string::size_type nColon = str.find(":");
         if (nColon != string::npos)
         {
@@ -538,6 +564,30 @@ int ReadHTTPHeaders(std::basic_istream<char>& stream, map<string, string>& mapHe
     return nLen;
 }
 
+static void ReadHTTPBody(std::basic_istream<char>& stream, int nLen, string& strMessageRet)
+{
+    strMessageRet = "";
+    if (nLen > 0)
+    {
+        vector<char> vch(nLen);
+        stream.read(&vch[0], nLen);
+        strMessageRet = string(vch.begin(), vch.end());
+    }
+}
+
+static void SetHTTPConnectionHeader(map<string, string>& mapHeaders, int nProto)
+{
+    string sConHdr = mapHeaders["connection"];
+
+    if ((sConHdr != "close") && (sConHdr != "keep-alive"))
+    {
+        if (nProto >= 1)
+            mapHeaders["connection"] = "keep-alive";
+        else
+            mapHeaders["connection"] = "close";
+    }
+}
+
 int ReadHTTPMessage(std::basic_istream<char>& stream, map<string,
                     string>& mapHeadersRet, string& strMessageRet,
                     int nProto)
@@ -551,22 +601,8 @@ int ReadHTTPMessage(std::basic_istream<char>& stream, map<string,
         return HTTP_INTERNAL_SERVER_ERROR;
 
     // Read message
-    if (nLen > 0)
-    {
-        vector<char> vch(nLen);
-        stream.read(&vch[0], nLen);
-        strMessageRet = string(vch.begin(), vch.end());
-    }
-
-    string sConHdr = mapHeadersRet["connection"];
-
-    if ((sConHdr != "close") && (sConHdr != "keep-alive"))
-    {
-        if (nProto >= 1)
-            mapHeadersRet["connection"] = "keep-alive";
-        else
-            mapHeadersRet["connection"] = "close";
-    }
+    ReadHTTPBody(stream, nLen, strMessageRet);
+    SetHTTPConnectionHeader(mapHeadersRet, nProto);
 
     return HTTP_OK;
 }
@@ -812,7 +848,11 @@ private:
 // destroy them under a late thread.
 static boost::mutex* pmutexRPCShutdown = new boost::mutex();
 static ioContext* pRPCIOService = NULL;
-static std::set<AcceptedConnection*>* psetIdleRPCConnections = new std::set<AcceptedConnection*>();
+// Each idle connection, with the time it went idle. A connection is idle
+// while it waits for a request and while it sends the request's line and
+// headers, until it is authorized. One idle for longer than
+// RPC_REQUEST_TIMEOUT is shut down (SweepIdleRPCConnections).
+static std::map<AcceptedConnection*, int64_t>* pmapIdleRPCConnections = new std::map<AcceptedConnection*, int64_t>();
 // Handler threads started and not yet finished. Their connections use the
 // listener's io_service and SSL context, so the listener waits for this to reach
 // zero before those go out of scope.
@@ -828,9 +868,27 @@ static void SetRPCConnectionIdle(AcceptedConnection* conn, bool fIdle)
 {
     boost::mutex::scoped_lock lock(*pmutexRPCShutdown);
     if (fIdle)
-        psetIdleRPCConnections->insert(conn);
+        (*pmapIdleRPCConnections)[conn] = GetTime();
     else
-        psetIdleRPCConnections->erase(conn);
+        pmapIdleRPCConnections->erase(conn);
+}
+
+// Shut down the connections idle for longer than RPC_REQUEST_TIMEOUT. Their
+// handler threads then read an error and close them.
+static void SweepIdleRPCConnections()
+{
+    int64_t nNow = GetTime();
+    boost::mutex::scoped_lock lock(*pmutexRPCShutdown);
+    for (std::map<AcceptedConnection*, int64_t>::iterator it = pmapIdleRPCConnections->begin(); it != pmapIdleRPCConnections->end(); )
+    {
+        if (nNow - it->second > RPC_REQUEST_TIMEOUT)
+        {
+            it->first->shutdownSocket();
+            pmapIdleRPCConnections->erase(it++);
+        }
+        else
+            ++it;
+    }
 }
 
 void StopRPCThreads()
@@ -838,8 +896,8 @@ void StopRPCThreads()
     boost::mutex::scoped_lock lock(*pmutexRPCShutdown);
     if (pRPCIOService)
         pRPCIOService->stop();
-    BOOST_FOREACH(AcceptedConnection* conn, *psetIdleRPCConnections)
-        conn->shutdownSocket();
+    for (std::map<AcceptedConnection*, int64_t>::iterator it = pmapIdleRPCConnections->begin(); it != pmapIdleRPCConnections->end(); ++it)
+        it->first->shutdownSocket();
 }
 
 void ThreadRPCServer(void* parg)
@@ -936,14 +994,23 @@ static void RPCAcceptHandler(boost::shared_ptr< basic_socket_acceptor<Protocol> 
         delete conn;
     }
 
-    // start HTTP client thread
+    // start HTTP client thread, unless MAX_RPC_CONNECTIONS are being handled
     else
     {
+        bool fFull;
         {
             boost::mutex::scoped_lock lock(*pmutexRPCShutdown);
-            ++nRPCConnectionThreads;
+            fFull = nRPCConnectionThreads >= MAX_RPC_CONNECTIONS;
+            if (!fFull)
+                ++nRPCConnectionThreads;
         }
-        if (!StartCoreThread("rpc-conn", ThreadRPCServer3, conn))
+        if (fFull)
+        {
+            if (fDebug)
+                printf("ThreadRPCServer: %d connections open, refusing one\n", MAX_RPC_CONNECTIONS);
+            delete conn;
+        }
+        else if (!StartCoreThread("rpc-conn", ThreadRPCServer3, conn))
         {
             printf("Failed to create RPC server client thread\n");
             delete conn;
@@ -1085,8 +1152,29 @@ void ThreadRPCServer2(void* parg)
         pRPCIOService = &io_service;
     }
     vnThreadsRunning[THREAD_RPCLISTENER]--;
+    // Every 5 s, shut down the connections idle for longer than RPC_REQUEST_TIMEOUT.
+    boost::asio::steady_timer timerSweep(io_service);
+    boost::function<void(const boost::system::error_code&)> fnSweep;
+    fnSweep = [&timerSweep, &fnSweep](const boost::system::error_code& ec) {
+        if (ec)
+            return;
+        SweepIdleRPCConnections();
+#if BOOST_VERSION >= 106600
+        timerSweep.expires_after(std::chrono::seconds(5));
+#else
+        timerSweep.expires_from_now(std::chrono::seconds(5));
+#endif
+        timerSweep.async_wait(fnSweep);
+    };
+#if BOOST_VERSION >= 106600
+    timerSweep.expires_after(std::chrono::seconds(5));
+#else
+    timerSweep.expires_from_now(std::chrono::seconds(5));
+#endif
+    timerSweep.async_wait(fnSweep);
     while (!fShutdown)
         io_service.run_one();
+    timerSweep.cancel();
     vnThreadsRunning[THREAD_RPCLISTENER]++;
     {
         boost::mutex::scoped_lock lock(*pmutexRPCShutdown);
@@ -1224,15 +1312,15 @@ void ThreadRPCServer3(void* parg)
         if (!ReadHTTPRequestLine(conn->stream(), nProto, strMethod, strURI))
             break;
 
-        // Read HTTP message headers and body
-        ReadHTTPMessage(conn->stream(), mapHeaders, strRequest, nProto);
-
-        // Busy from here until the reply is written
-        SetRPCConnectionIdle(conn, false);
-        if (fShutdown)
+        // Read HTTP message headers
+        int nLen = ReadHTTPHeaders(conn->stream(), mapHeaders);
+        if (nLen < 0 || nLen > (int)MAX_SIZE)
+        {
+            conn->stream() << HTTPReply(HTTP_BAD_REQUEST, "", false) << std::flush;
             break;
+        }
 
-        // Check authorization
+        // Check authorization before the body is read
         if (mapHeaders.count("authorization") == 0)
         {
             conn->stream() << HTTPReply(HTTP_UNAUTHORIZED, "", false) << std::flush;
@@ -1250,6 +1338,15 @@ void ThreadRPCServer3(void* parg)
             conn->stream() << HTTPReply(HTTP_UNAUTHORIZED, "", false) << std::flush;
             break;
         }
+
+        // Busy from here until the reply is written
+        SetRPCConnectionIdle(conn, false);
+        if (fShutdown)
+            break;
+
+        // Read HTTP message body
+        ReadHTTPBody(conn->stream(), nLen, strRequest);
+        SetHTTPConnectionHeader(mapHeaders, nProto);
         if (mapHeaders["connection"] == "close")
             fRun = false;
 

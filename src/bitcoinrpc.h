@@ -20,6 +20,15 @@ class CBlockIndex;
 #include "util.h"
 #include "checkpoints.h"
 
+/** Longest request, status or header line the RPC server and client read. */
+static const unsigned int MAX_HTTP_LINE_LENGTH = 8192;
+/** Most header lines in one HTTP message. */
+static const int MAX_HTTP_HEADERS = 100;
+/** Most RPC connections handled at once; more are refused. */
+static const int MAX_RPC_CONNECTIONS = 32;
+/** Seconds a connection may take to send a request's line and headers, or wait between requests. */
+static const int RPC_REQUEST_TIMEOUT = 30;
+
 // HTTP status codes
 enum HTTPStatusCode
 {
