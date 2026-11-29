@@ -260,19 +260,20 @@ namespace Checkpoints
         assert(mapBlockIndex.count(hashSyncCheckpoint));
         const CBlockIndex* pindexSync = mapBlockIndex[hashSyncCheckpoint];
 
-        // The main chain is a single line through pprev. So when the parent and the
-        // sync-checkpoint are both on it, the walk below can only end at the
-        // sync-checkpoint and the check passes: skip it.
-        AssertLockHeld(cs_main); // IsInMainChain() reads pnext and pindexBest
-        if (nHeight > pindexSync->nHeight &&
-            !(pindexPrev->IsInMainChain() && pindexSync->IsInMainChain()))
+        if (nHeight > pindexSync->nHeight)
         {
-            // trace back to same height as sync-checkpoint
+            // Trace back to the sync-checkpoint's height. The main chain is a
+            // single line through pprev: once the walk reaches it, and the
+            // sync-checkpoint is on it, the walk can only end at the
+            // sync-checkpoint, so it stops there.
+            AssertLockHeld(cs_main); // IsInMainChain() reads pnext and pindexBest
+            bool fSyncInMain = pindexSync->IsInMainChain();
             const CBlockIndex* pindex = pindexPrev;
-            while (pindex->nHeight > pindexSync->nHeight)
+            while (pindex->nHeight > pindexSync->nHeight && !(fSyncInMain && pindex->IsInMainChain()))
                 if (!(pindex = pindex->pprev))
                     return error("CheckSync: pprev null - block index structure failure");
-            if (pindex->nHeight < pindexSync->nHeight || pindex->GetBlockHash() != hashSyncCheckpoint)
+            if (!(fSyncInMain && pindex->IsInMainChain()) &&
+                (pindex->nHeight < pindexSync->nHeight || pindex->GetBlockHash() != hashSyncCheckpoint))
                 return false; // only descendant of sync-checkpoint can pass check
         }
         if (nHeight == pindexSync->nHeight && hashBlock != hashSyncCheckpoint)
@@ -425,7 +426,12 @@ bool CSyncCheckpoint::CheckSignature()
     if (!key.SetPubKey(ParseHex(CSyncCheckpoint::strMasterPubKey)))
         return error("CSyncCheckpoint::CheckSignature() : SetPubKey failed");
     if (!key.Verify(Hash(vchMsg.begin(), vchMsg.end()), vchSig))
-        return error("CSyncCheckpoint::CheckSignature() : verify signature failed");
+    {
+        // Printed only with -debug.
+        if (fDebug)
+            error("CSyncCheckpoint::CheckSignature() : verify signature failed");
+        return false;
+    }
 
     // Now unserialize the data
     CDataStream sMsg(vchMsg, SER_NETWORK, PROTOCOL_VERSION);

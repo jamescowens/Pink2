@@ -128,6 +128,16 @@ bool static IsFromMe(CTransaction& tx)
     return false;
 }
 
+// Whether any input of tx spends a wallet's output; no values are summed.
+bool static HasWalletInput(const CTransaction& tx)
+{
+    BOOST_FOREACH(CWallet* pwallet, setpwalletRegistered)
+        BOOST_FOREACH(const CTxIn& txin, tx.vin)
+            if (pwallet->IsMine(txin))
+                return true;
+    return false;
+}
+
 // get the wallet transaction with the given hash (if it exists)
 bool static GetTransaction(const uint256& hashTx, CWalletTx& wtx)
 {
@@ -227,7 +237,8 @@ bool AddOrphanTx(const CTransaction& tx)
 
     if (nSize > 5000)
     {
-        printf("ignoring large orphan tx (size: %" PRIszu ", hash: %s)\n", nSize, hash.ToString().substr(0,10).c_str());
+        if (fDebug)
+            printf("ignoring large orphan tx (size: %" PRIszu ", hash: %s)\n", nSize, hash.ToString().substr(0,10).c_str());
         return false;
     }
 
@@ -235,8 +246,9 @@ bool AddOrphanTx(const CTransaction& tx)
     BOOST_FOREACH(const CTxIn& txin, tx.vin)
         mapOrphanTransactionsByPrev[txin.prevout.hash].insert(hash);
 
-    printf("stored orphan tx %s (mapsz %" PRIszu ")\n", hash.ToString().substr(0,10).c_str(),
-        mapOrphanTransactions.size());
+    if (fDebug)
+        printf("stored orphan tx %s (mapsz %" PRIszu ")\n", hash.ToString().substr(0,10).c_str(),
+            mapOrphanTransactions.size());
     return true;
 }
 
@@ -504,9 +516,6 @@ bool CTransaction::CheckTransaction() const
         return DoS(10, error("CTransaction::CheckTransaction() : vin empty"));
     if (vout.empty())
         return DoS(10, error("CTransaction::CheckTransaction() : vout empty"));
-    // Time (prevent mempool memory exhaustion attack)
-    if (nTime > FutureDrift(GetAdjustedTime()))
-        return DoS(10, error("CTransaction::CheckTransaction() : timestamp is too far into the future"));
     // Size limits
     if (::GetSerializeSize(*this, SER_NETWORK, PROTOCOL_VERSION) > MAX_BLOCK_SIZE)
         return DoS(100, error("CTransaction::CheckTransaction() : size limits failed"));
@@ -601,9 +610,25 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
     if (tx.IsCoinStake())
         return tx.DoS(100, error("CTxMemPool::accept() : coinstake as individual tx"));
 
+    // Not yet: a transaction stamped more than 10 minutes ahead of our clock.
+    // The pool holds what can go into a block soon, and the refusal carries
+    // no score; a block's own time bounds the transactions in it.
+    if (tx.nTime > FutureDrift(GetAdjustedTime()))
+    {
+        if (fDebug || HasWalletInput(tx))
+            error("CTxMemPool::accept() : timestamp is too far into the future");
+        return false;
+    }
+
     // Rather not work on nonstandard transactions (unless -testnet)
+    // A policy refusal of a transaction from a peer is printed only with
+    // -debug; one of the wallet's own transactions is always printed.
     if (!fTestNet && !tx.IsStandard())
-        return error("CTxMemPool::accept() : nonstandard transaction type");
+    {
+        if (fDebug || HasWalletInput(tx))
+            error("CTxMemPool::accept() : nonstandard transaction type");
+        return false;
+    }
 
     // Do we already have it?
     uint256 hash = tx.GetHash();
@@ -659,7 +684,11 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
 
         // Check for non-standard pay-to-script-hash in inputs
         if (!tx.AreInputsStandard(mapInputs) && !fTestNet)
-            return error("CTxMemPool::accept() : nonstandard transaction input");
+        {
+            if (fDebug || HasWalletInput(tx))
+                error("CTxMemPool::accept() : nonstandard transaction input");
+            return false;
+        }
 
         // Note: if you modify this code to accept non-standard transactions, then
         // you should add code here to check that the transaction does a
@@ -671,9 +700,13 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
         // Don't accept it if it can't get into a block
         int64_t txMinFee = tx.GetMinFee(1000, GMF_RELAY, nSize);
         if (nFees < txMinFee)
-            return error("CTxMemPool::accept() : not enough fees %s, %" PRId64 " < %" PRId64 "",
-                         hash.ToString().c_str(),
-                         nFees, txMinFee);
+        {
+            if (fDebug || HasWalletInput(tx))
+                error("CTxMemPool::accept() : not enough fees %s, %" PRId64 " < %" PRId64 "",
+                      hash.ToString().c_str(),
+                      nFees, txMinFee);
+            return false;
+        }
 
         // Continuously rate-limit free transactions
         // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
@@ -693,7 +726,11 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
                 // -limitfreerelay unit is thousand-bytes-per-minute
                 // At default rate it would take over a month to fill 1GB
                 if (dFreeCount > GetArg("-limitfreerelay", 15)*10*1000 && !IsFromMe(tx))
-                    return error("CTxMemPool::accept() : free transaction rejected by rate limiter");
+                {
+                    if (fDebug)
+                        error("CTxMemPool::accept() : free transaction rejected by rate limiter");
+                    return false;
+                }
                 if (fDebug)
                     printf("Rate limit dFreeCount: %g => %g\n", dFreeCount, dFreeCount+nSize);
                 dFreeCount += nSize;
@@ -704,7 +741,9 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
         // This is done last to help prevent CPU exhaustion denial-of-service attacks.
         if (!tx.ConnectInputs(txdb, mapInputs, mapUnused, CDiskTxPos(1,1,1), pindexBest, false, false))
         {
-            return error("CTxMemPool::accept() : ConnectInputs failed %s", hash.ToString().substr(0,10).c_str());
+            if (fDebug || HasWalletInput(tx))
+                error("CTxMemPool::accept() : ConnectInputs failed %s", hash.ToString().substr(0,10).c_str());
+            return false;
         }
     }
 
@@ -976,14 +1015,6 @@ bool CBlock::ReadFromDisk(const CBlockIndex* pindex, bool fReadTransactions)
     return true;
 }
 
-uint256 static GetOrphanRoot(const CBlock* pblock)
-{
-    // Work back to the first block in the orphan chain
-    while (mapOrphanBlocks.count(pblock->hashPrevBlock))
-        pblock = mapOrphanBlocks[pblock->hashPrevBlock];
-    return pblock->GetHash();
-}
-
 // ppcoin: find block wanted by given orphan block
 uint256 WantedByOrphan(const CBlock* pblockOrphan)
 {
@@ -991,6 +1022,261 @@ uint256 WantedByOrphan(const CBlock* pblockOrphan)
     while (mapOrphanBlocks.count(pblockOrphan->hashPrevBlock))
         pblockOrphan = mapOrphanBlocks[pblockOrphan->hashPrevBlock];
     return pblockOrphan->hashPrevBlock;
+}
+
+// Ask a peer for the blocks after our best block, toward an orphan block's
+// missing parents. The request starts from our best block and carries no
+// stop.
+static void AskForOrphanParents(CNode* pfrom)
+{
+    pfrom->PushGetBlocks(pindexBest, uint256(0));
+}
+
+// Orphan blocks from peers are accounted to the network group of the peer that
+// sent them, and only they count toward MAX_ORPHAN_BLOCKS and
+// MAX_ORPHAN_BLOCKS_SIZE. The node's own and imported blocks (an empty source)
+// are held as before and never given up for room.
+namespace {
+struct COrphanBlockEntry
+{
+    std::vector<unsigned char> vSource;
+    unsigned int nSize;
+    uint64_t nSequence;
+};
+struct COrphanBlockSource
+{
+    uint64_t nSize;
+    std::map<uint64_t, uint256> mapBySequence;
+    COrphanBlockSource() : nSize(0) {}
+};
+}
+static map<uint256, COrphanBlockEntry> mapOrphanBlockEntries;
+static map<std::vector<unsigned char>, COrphanBlockSource> mapOrphanBlockSources;
+static unsigned int nPeerOrphanBlocks = 0;
+static uint64_t nPeerOrphanBlocksSize = 0;
+static uint64_t nOrphanBlockSequence = 0;
+
+uint64_t GetOrphanBlocksSize()
+{
+    return nPeerOrphanBlocksSize;
+}
+
+unsigned int GetOrphanBlocksCount()
+{
+    return nPeerOrphanBlocks;
+}
+
+bool EraseOrphanBlock(const uint256& hash)
+{
+    AssertLockHeld(cs_main);
+    map<uint256, CBlock*>::iterator it = mapOrphanBlocks.find(hash);
+    if (it == mapOrphanBlocks.end())
+        return false;
+    CBlock* pblock = it->second;
+    for (multimap<uint256, CBlock*>::iterator mi = mapOrphanBlocksByPrev.lower_bound(pblock->hashPrevBlock);
+         mi != mapOrphanBlocksByPrev.upper_bound(pblock->hashPrevBlock); ++mi)
+    {
+        if (mi->second == pblock)
+        {
+            mapOrphanBlocksByPrev.erase(mi);
+            break;
+        }
+    }
+    setStakeSeenOrphan.erase(pblock->GetProofOfStake());
+
+    map<uint256, COrphanBlockEntry>::iterator ie = mapOrphanBlockEntries.find(hash);
+    if (ie != mapOrphanBlockEntries.end())
+    {
+        if (!ie->second.vSource.empty())
+        {
+            map<std::vector<unsigned char>, COrphanBlockSource>::iterator is = mapOrphanBlockSources.find(ie->second.vSource);
+            if (is != mapOrphanBlockSources.end())
+            {
+                is->second.nSize -= ie->second.nSize;
+                is->second.mapBySequence.erase(ie->second.nSequence);
+                if (is->second.mapBySequence.empty())
+                    mapOrphanBlockSources.erase(is);
+            }
+            nPeerOrphanBlocks--;
+            nPeerOrphanBlocksSize -= ie->second.nSize;
+        }
+        mapOrphanBlockEntries.erase(ie);
+    }
+    mapOrphanBlocks.erase(it);
+    delete pblock;
+    return true;
+}
+
+// The source, other than vSource, that holds the most by count or (fBySize)
+// by bytes, if it holds at least as much as vSource would with the new block
+// of nSize bytes. Returns the end iterator when there is none.
+static map<std::vector<unsigned char>, COrphanBlockSource>::iterator LargestOtherOrphanBlockSource(
+    const std::vector<unsigned char>& vSource, bool fBySize, unsigned int nSize)
+{
+    uint64_t nSender = fBySize ? nSize : 1;
+    map<std::vector<unsigned char>, COrphanBlockSource>::iterator itFrom = mapOrphanBlockSources.find(vSource);
+    if (itFrom != mapOrphanBlockSources.end())
+        nSender += fBySize ? itFrom->second.nSize : itFrom->second.mapBySequence.size();
+
+    map<std::vector<unsigned char>, COrphanBlockSource>::iterator itLargest = mapOrphanBlockSources.end();
+    uint64_t nLargest = 0;
+    for (map<std::vector<unsigned char>, COrphanBlockSource>::iterator it = mapOrphanBlockSources.begin(); it != mapOrphanBlockSources.end(); ++it)
+    {
+        if (it == itFrom)
+            continue;
+        uint64_t n = fBySize ? it->second.nSize : it->second.mapBySequence.size();
+        if (n >= nSender && n > nLargest)
+        {
+            nLargest = n;
+            itLargest = it;
+        }
+    }
+    return itLargest;
+}
+
+// Erases the newest block of the largest other source. Returns false, erasing
+// nothing, when no other source holds at least as much as vSource would.
+static bool MakeRoomForOrphanBlock(const std::vector<unsigned char>& vSource, bool fBySize, unsigned int nSize)
+{
+    map<std::vector<unsigned char>, COrphanBlockSource>::iterator it = LargestOtherOrphanBlockSource(vSource, fBySize, nSize);
+    if (it == mapOrphanBlockSources.end())
+        return false;
+    uint256 hashNewest = it->second.mapBySequence.rbegin()->second;
+    return EraseOrphanBlock(hashNewest);
+}
+
+// Stores a copy of a block whose parent is unknown. vSource is the sending
+// peer's network group, or empty for the node's own and imported blocks.
+// Returns the stored copy, or NULL when the block is already held or a peer's
+// block finds no room.
+CBlock* AddOrphanBlock(const CBlock& block, const std::vector<unsigned char>& vSource)
+{
+    AssertLockHeld(cs_main);
+    uint256 hash = block.GetHash(true);
+    if (mapOrphanBlocks.count(hash))
+        return NULL;
+    unsigned int nSize = ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
+
+    if (!vSource.empty())
+    {
+        bool fCountFull = nPeerOrphanBlocks >= MAX_ORPHAN_BLOCKS;
+        bool fSizeFull = nPeerOrphanBlocksSize + nSize > MAX_ORPHAN_BLOCKS_SIZE;
+        // Refuse before giving up anything when a limit has no one to take from.
+        if (fCountFull && LargestOtherOrphanBlockSource(vSource, false, nSize) == mapOrphanBlockSources.end())
+            return NULL;
+        if (fSizeFull && LargestOtherOrphanBlockSource(vSource, true, nSize) == mapOrphanBlockSources.end())
+            return NULL;
+        while (nPeerOrphanBlocks >= MAX_ORPHAN_BLOCKS)
+            if (!MakeRoomForOrphanBlock(vSource, false, nSize))
+                return NULL;
+        while (nPeerOrphanBlocksSize + nSize > MAX_ORPHAN_BLOCKS_SIZE)
+            if (!MakeRoomForOrphanBlock(vSource, true, nSize))
+                return NULL;
+    }
+
+    CBlock* pblock = new CBlock(block);
+    mapOrphanBlocks.insert(make_pair(hash, pblock));
+    mapOrphanBlocksByPrev.insert(make_pair(pblock->hashPrevBlock, pblock));
+    if (pblock->IsProofOfStake())
+        setStakeSeenOrphan.insert(pblock->GetProofOfStake());
+
+    COrphanBlockEntry& entry = mapOrphanBlockEntries[hash];
+    entry.vSource = vSource;
+    entry.nSize = nSize;
+    entry.nSequence = ++nOrphanBlockSequence;
+    if (!vSource.empty())
+    {
+        COrphanBlockSource& source = mapOrphanBlockSources[vSource];
+        source.nSize += nSize;
+        source.mapBySequence[entry.nSequence] = hash;
+        nPeerOrphanBlocks++;
+        nPeerOrphanBlocksSize += nSize;
+    }
+    return pblock;
+}
+
+// Passes each held block that descends from hashParent to fnAccept, parents
+// before children and siblings in the order they were stored, and lets go of
+// each one passed. The children of a block fnAccept refuses stay held.
+void ConnectOrphanBlocks(const uint256& hashParent, bool (*fnAccept)(CBlock* pblock))
+{
+    AssertLockHeld(cs_main);
+    vector<uint256> vWorkQueue;
+    vWorkQueue.push_back(hashParent);
+    for (unsigned int i = 0; i < vWorkQueue.size(); i++)
+    {
+        uint256 hashPrev = vWorkQueue[i];
+        vector<CBlock*> vOrphans;
+        for (multimap<uint256, CBlock*>::iterator mi = mapOrphanBlocksByPrev.lower_bound(hashPrev);
+             mi != mapOrphanBlocksByPrev.upper_bound(hashPrev);
+             ++mi)
+            vOrphans.push_back((*mi).second);
+        BOOST_FOREACH(CBlock* pblockOrphan, vOrphans)
+        {
+            uint256 hashOrphan = pblockOrphan->GetHash(true);
+            if (fnAccept(pblockOrphan))
+                vWorkQueue.push_back(hashOrphan);
+            EraseOrphanBlock(hashOrphan);
+        }
+    }
+}
+
+static bool AcceptOrphanBlock(CBlock* pblock)
+{
+    return pblock->AcceptBlock();
+}
+
+// Blocks of the main chain by height, from which locators are built:
+// vLocatorChain[h]->pprev == vLocatorChain[h - 1], and vLocatorChain[0] is the
+// genesis block.
+static std::vector<const CBlockIndex*> vLocatorChain;
+static CCriticalSection cs_vLocatorChain;
+
+void ResetBlockLocatorCache()
+{
+    LOCK(cs_vLocatorChain);
+    vLocatorChain.clear();
+}
+
+void CBlockLocator::Set(const CBlockIndex* pindex)
+{
+    vHave.clear();
+    if (pindex)
+    {
+        LOCK(cs_vLocatorChain);
+        // Walk back only until a block vLocatorChain already holds.
+        std::vector<const CBlockIndex*> vAbove;
+        const CBlockIndex* pfork = pindex;
+        while (pfork && !(pfork->nHeight < (int)vLocatorChain.size() && vLocatorChain[pfork->nHeight] == pfork))
+        {
+            vAbove.push_back(pfork);
+            pfork = pfork->pprev;
+        }
+        int nForkHeight = pfork ? pfork->nHeight : -1;
+
+        int nStep = 1;
+        int nHeight = pindex->nHeight;
+        while (nHeight >= 0)
+        {
+            const CBlockIndex* pAt = nHeight > nForkHeight ? vAbove[pindex->nHeight - nHeight] : vLocatorChain[nHeight];
+            vHave.push_back(pAt->GetBlockHash());
+
+            // Exponentially larger steps back
+            nHeight -= nStep;
+            if (vHave.size() > 10)
+                nStep *= 2;
+        }
+
+        // Keep the main chain: extend it, or replace what a reorganization
+        // left behind. A side branch block leaves it as it is.
+        if (!vAbove.empty() && pindex->IsInMainChain())
+        {
+            vLocatorChain.resize(nForkHeight + 1);
+            for (std::vector<const CBlockIndex*>::reverse_iterator it = vAbove.rbegin(); it != vAbove.rend(); ++it)
+                vLocatorChain.push_back(*it);
+        }
+    }
+    vHave.push_back((!fTestNet ? hashGenesisBlock : hashGenesisBlockTestNet));
 }
 
 // miner's coin base reward
@@ -1454,7 +1740,14 @@ bool CTransaction::FetchInputs(CTxDB& txdb, const map<uint256, CTxIndex>& mapTes
         {
             // Get prev tx from single transactions in memory
             if (!mempool.lookup(prevout.hash, txPrev))
-                return error("FetchInputs() : %s mempool Tx prev not found %s", GetHash().ToString().substr(0,10).c_str(),  prevout.hash.ToString().substr(0,10).c_str());
+            {
+                // Outside a block and the miner (a transaction offered to
+                // the pool, signrawtransaction, getblocktemplate), a missing
+                // input is the normal orphan case, printed only with -debug.
+                if (fBlock || fMiner || fDebug)
+                    return error("FetchInputs() : %s mempool Tx prev not found %s", GetHash().ToString().substr(0,10).c_str(),  prevout.hash.ToString().substr(0,10).c_str());
+                return false;
+            }
             if (!fFound)
                 txindex.vSpent.resize(txPrev.vout.size());
         }
@@ -1553,7 +1846,7 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTx
             if (txPrev.IsCoinBase() || txPrev.IsCoinStake())
                 for (const CBlockIndex* pindex = pindexBlock; pindex && pindexBlock->nHeight - pindex->nHeight < nCoinbaseMaturity; pindex = pindex->pprev)
                     if (pindex->nBlockPos == txindex.pos.nBlockPos && pindex->nFile == txindex.pos.nFile)
-                        return error("ConnectInputs() : tried to spend %s at depth %d", txPrev.IsCoinBase() ? "coinbase" : "coinstake", pindexBlock->nHeight - pindex->nHeight);
+                        return (fBlock || fMiner || fDebug) ? error("ConnectInputs() : tried to spend %s at depth %d", txPrev.IsCoinBase() ? "coinbase" : "coinstake", pindexBlock->nHeight - pindex->nHeight) : false;
 
             // ppcoin: check transaction timestamp
             if (txPrev.nTime > nTime)
@@ -1579,7 +1872,7 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTx
             // This doesn't trigger the DoS code on purpose; if it did, it would make it easier
             // for an attacker to attempt to split the network.
             if (!txindex.vSpent[prevout.n].IsNull())
-                return fMiner ? false : error("ConnectInputs() : %s prev tx already used at %s", GetHash().ToString().substr(0,10).c_str(), txindex.vSpent[prevout.n].ToString().c_str());
+                return fMiner ? false : (fBlock || fDebug) ? error("ConnectInputs() : %s prev tx already used at %s", GetHash().ToString().substr(0,10).c_str(), txindex.vSpent[prevout.n].ToString().c_str()) : false;
 
             // Skip ECDSA signature verification when connecting blocks (fBlock=true)
             // before the last blockchain checkpoint. This is safe because block merkle hashes are
@@ -1932,6 +2225,9 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
     if (!txdb.TxnBegin())
         return error("SetBestChain() : TxnBegin failed");
 
+    // The block that ends up best: the last one connected.
+    CBlockIndex* pindexNewBest = pindexNew;
+
     if (pindexGenesisBlock == NULL && hash == (!fTestNet ? hashGenesisBlock : hashGenesisBlockTestNet))
     {
         txdb.WriteHashBestChain(hash);
@@ -1971,7 +2267,8 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
             return error("SetBestChain() : Reorganize failed");
         }
 
-        // Connect further blocks
+        // Connect further blocks; the best block is the last one connected.
+        CBlockIndex* pindexConnected = pindexIntermediate;
         BOOST_REVERSE_FOREACH(CBlockIndex *pindex, vpindexSecondary)
         {
             CBlock block;
@@ -1987,23 +2284,25 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
             // errors now are not fatal, we still did a reorganisation to a new chain in a valid way
             if (!block.SetBestChainInner(txdb, pindex))
                 break;
+            pindexConnected = pindex;
         }
+        pindexNewBest = pindexConnected;
     }
 
     // Update best block in wallet (so we can detect restored wallets)
     bool fIsInitialDownload = IsInitialBlockDownload();
     if (!fIsInitialDownload)
     {
-        const CBlockLocator locator(pindexNew);
+        const CBlockLocator locator(pindexNewBest);
         ::SetBestChain(locator);
     }
 
     // New best block
-    hashBestChain = hash;
-    pindexBest = pindexNew;
+    hashBestChain = pindexNewBest->GetBlockHash();
+    pindexBest = pindexNewBest;
     pblockindexFBBHLast = NULL;
     nBestHeight = pindexBest->nHeight;
-    nBestChainTrust = pindexNew->nChainTrust;
+    nBestChainTrust = pindexNewBest->nChainTrust;
     nTimeBestReceived = GetAdjustedTime();
     nTransactionsUpdated++;
 
@@ -2472,21 +2771,25 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
 {
     AssertLockHeld(cs_main);
 
+    // For a block from a peer, the duplicate and proof-of-work refusals that
+    // follow print only with -debug. The results are unchanged.
+    bool fPrint = !pfrom || fDebug;
+
     // Check for duplicate
     uint256 hash = pblock->GetHash(true);
     if (mapBlockIndex.count(hash))
-        return error("ProcessBlock() : already have block %d %s", mapBlockIndex[hash]->nHeight, hash.ToString().substr(0,20).c_str());
+        return fPrint ? error("ProcessBlock() : already have block %d %s", mapBlockIndex[hash]->nHeight, hash.ToString().substr(0,20).c_str()) : false;
     if (mapOrphanBlocks.count(hash))
-        return error("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str());
+        return fPrint ? error("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str()) : false;
 
     if (pindexBest->nTime > nTimeV231 && pblock->IsProofOfWork())
-        return error("ProcessBlock() : Received POW Block. Proof-of-work was disabled on Friday August 9, 2019 12:00:00 AM UTC. \n");
+        return fPrint ? error("ProcessBlock() : Received POW Block. Proof-of-work was disabled on Friday August 9, 2019 12:00:00 AM UTC. \n") : false;
 
     // ppcoin: check proof-of-stake
     // Limited duplicity on stake: prevents block flood attack
     // Duplicate stake allowed only when there is orphan child block
     if (pblock->IsProofOfStake() && setStakeSeen.count(pblock->GetProofOfStake()) && !mapOrphanBlocksByPrev.count(hash) && !Checkpoints::WantedByPendingSyncCheckpoint(hash))
-        return error("ProcessBlock() : duplicate proof-of-stake (%s, %d) for block %s", pblock->GetProofOfStake().first.ToString().c_str(), pblock->GetProofOfStake().second, hash.ToString().c_str());
+        return fPrint ? error("ProcessBlock() : duplicate proof-of-stake (%s, %d) for block %s", pblock->GetProofOfStake().first.ToString().c_str(), pblock->GetProofOfStake().second, hash.ToString().c_str()) : false;
 
     // Preliminary checks
     if (!pblock->CheckBlock())
@@ -2534,23 +2837,21 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
             // Duplicate stake allowed only when there is orphan child block
             if (setStakeSeenOrphan.count(pblock->GetProofOfStake()) && !mapOrphanBlocksByPrev.count(hash) && !Checkpoints::WantedByPendingSyncCheckpoint(hash))
                 return error("ProcessBlock() : duplicate proof-of-stake (%s, %d) for orphan block %s", pblock->GetProofOfStake().first.ToString().c_str(), pblock->GetProofOfStake().second, hash.ToString().c_str());
-            else
-                setStakeSeenOrphan.insert(pblock->GetProofOfStake());
         }
-        CBlock* pblock2 = new CBlock(*pblock);
-        mapOrphanBlocks.insert(make_pair(hash, pblock2));
-        mapOrphanBlocksByPrev.insert(make_pair(pblock2->hashPrevBlock, pblock2));
+        CBlock* pblock2 = AddOrphanBlock(*pblock, pfrom ? pfrom->addr.GetGroup() : std::vector<unsigned char>());
+        if (!pblock2 && fPrint)
+            error("ProcessBlock() : orphan block %s not held, no room", hash.ToString().c_str());
 
-        // Ask this guy to fill in what we're missing
+        // Ask this guy to fill in what we're missing, whether or not the block is held
         if (pfrom)
         {
-            pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(pblock2));
+            AskForOrphanParents(pfrom);
             // ppcoin: getblocks may not obtain the ancestor block rejected
             // earlier by duplicate-stake check so we ask for it again directly
             if (!IsInitialBlockDownload())
-                pfrom->AskFor(CInv(MSG_BLOCK, WantedByOrphan(pblock2)));
+                pfrom->AskFor(CInv(MSG_BLOCK, WantedByOrphan(pblock)));
         }
-        return true;
+        return pblock2 != NULL;
     }
 
 
@@ -2593,24 +2894,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         return error("ProcessBlock() : AcceptBlock FAILED");
 
     // Recursively process any orphan blocks that depended on this one
-    vector<uint256> vWorkQueue;
-    vWorkQueue.push_back(hash);
-    for (unsigned int i = 0; i < vWorkQueue.size(); i++)
-    {
-        uint256 hashPrev = vWorkQueue[i];
-        for (multimap<uint256, CBlock*>::iterator mi = mapOrphanBlocksByPrev.lower_bound(hashPrev);
-             mi != mapOrphanBlocksByPrev.upper_bound(hashPrev);
-             ++mi)
-        {
-            CBlock* pblockOrphan = (*mi).second;
-            if (pblockOrphan->AcceptBlock())
-                vWorkQueue.push_back(pblockOrphan->GetHash(true));
-            mapOrphanBlocks.erase(pblockOrphan->GetHash());
-            setStakeSeenOrphan.erase(pblockOrphan->GetProofOfStake());
-            delete pblockOrphan;
-        }
-        mapOrphanBlocksByPrev.erase(hashPrev);
-    }
+    ConnectOrphanBlocks(hash, AcceptOrphanBlock);
 
     if (fDebug)
         printf("ProcessBlock: ACCEPTED\n");
@@ -3114,6 +3398,77 @@ bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
 // a large 4-byte int at any alignment.
 unsigned char pchMessageStart[4] = { 0xf2, 0xf4, 0xf9, 0xfb };
 
+// Answers a peer's queued getdata requests in order, while its send buffer has
+// room, and at most one block per call. ProcessMessages reads no further
+// message from the peer until the queue is empty.
+void static ProcessGetData(CNode* pfrom)
+{
+    AssertLockHeld(cs_main);
+    std::deque<CInv>::iterator it = pfrom->vRecvGetData.begin();
+    while (it != pfrom->vRecvGetData.end())
+    {
+        // Don't bother if send buffer is too full to respond anyway
+        if (fShutdown || pfrom->nSendSize >= SendBufferSize())
+            break;
+        const CInv& inv = *it;
+        it++;
+        if (fDebugNet)
+            printf("received getdata for: %s\n", inv.ToString().c_str());
+
+        if (inv.type == MSG_BLOCK)
+        {
+            // Send block from disk
+            map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(inv.hash);
+            if (mi != mapBlockIndex.end())
+            {
+                CBlock block;
+                block.ReadFromDisk((*mi).second);
+                pfrom->PushMessage("block", block);
+
+                // Trigger them to send a getblocks request for the next batch of inventory
+                if (inv.hash == pfrom->hashContinue)
+                {
+                    // Name our best block. The peer holds it as an orphan
+                    // and asks for the blocks up to it.
+                    vector<CInv> vInv;
+                    vInv.push_back(CInv(MSG_BLOCK, hashBestChain));
+                    pfrom->PushMessage("inv", vInv);
+                    pfrom->hashContinue = 0;
+                }
+            }
+        }
+        else if (inv.IsKnownType())
+        {
+            // Send stream from relay memory
+            bool pushed = false;
+            {
+                LOCK(cs_mapRelay);
+                map<CInv, CDataStream>::iterator mi = mapRelay.find(inv);
+                if (mi != mapRelay.end()) {
+                    pfrom->PushMessage(inv.GetCommand(), (*mi).second);
+                    pushed = true;
+                }
+            }
+            if (!pushed && inv.type == MSG_TX) {
+                CTransaction tx;
+                if (mempool.lookup(inv.hash, tx)) {
+                    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+                    ss.reserve(1000);
+                    ss << tx;
+                    pfrom->PushMessage("tx", ss);
+                }
+            }
+        }
+
+        // Track requests for our stuff
+        Inventory(inv.hash);
+
+        if (inv.type == MSG_BLOCK)
+            break;
+    }
+    pfrom->vRecvGetData.erase(pfrom->vRecvGetData.begin(), it);
+}
+
 bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, int64_t nTimeReceived)
 {
     RandAddSeedPerfmon();
@@ -3155,20 +3510,22 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             return false;
         }
 
-        if (fNTPSuccess && (nTime > (GetAdjustedTime() + 2) || nTime < (GetAdjustedTime() - 30)))
-        {
-            printf("partner %s does not have current time provided by NTP. "
-                   "Our time: %" PRIi64" Their time: %" PRIi64", disconnecting.", pfrom->addr.ToString().c_str(), GetAdjustedTime(), nTime);
-            pfrom->fDisconnect = true;
-            return false;
-        }
+        // A peer's clock is not checked here: what it sends is checked
+        // against our clock when it arrives.
+        if (fDebugNet && (nTime > GetAdjustedTime() + 120 || nTime < GetAdjustedTime() - 120))
+            printf("peer %s clock: its time %" PRId64 ", ours %" PRId64 "\n", pfrom->addr.ToString().c_str(), nTime, GetAdjustedTime());
 
         if (pfrom->nVersion == 10300)
             pfrom->nVersion = 300;
         if (!vRecv.empty())
             vRecv >> addrFrom >> nNonce;
         if (!vRecv.empty())
-            vRecv >> pfrom->strSubVer;
+        {
+            std::string strSubVer;
+            vRecv >> strSubVer;
+            pfrom->strSubVer = strSubVer.substr(0, MAX_SUBVERSION_LENGTH);
+            pfrom->cleanSubVer = SanitizeString(pfrom->strSubVer);
+        }
         if (!vRecv.empty())
             vRecv >> pfrom->nStartingHeight;
 
@@ -3367,6 +3724,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             }
         }
         CTxDB txdb("r");
+        bool fAskedForOrphanParents = false;
         for (unsigned int nInv = 0; nInv < vInv.size(); nInv++)
         {
             const CInv &inv = vInv[nInv];
@@ -3382,12 +3740,19 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             if (!fAlreadyHave)
                 pfrom->AskFor(inv);
             else if (inv.type == MSG_BLOCK && mapOrphanBlocks.count(inv.hash)) {
-                pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash]));
+                // One request per message: each starts from our best block.
+                if (!fAskedForOrphanParents)
+                    AskForOrphanParents(pfrom);
+                fAskedForOrphanParents = true;
             } else if (nInv == nLastBlock) {
                 // In case we are on a very long side-chain, it is possible that we already have
                 // the last block in an inv bundle sent in response to getblocks. Try to detect
                 // this situation and push another getblocks to continue.
-                pfrom->PushGetBlocks(mapBlockIndex[inv.hash], uint256(0));
+                // A single proof-of-work block on our main chain: ask for the
+                // blocks after our best block.
+                CBlockIndex* pindex = mapBlockIndex[inv.hash];
+                bool fLoneWorkBlock = vInv.size() == 1 && pindex->IsProofOfWork() && pindex->IsInMainChain();
+                pfrom->PushGetBlocks(fLoneWorkBlock ? pindexBest : pindex, uint256(0));
                 if (fDebug)
                     printf("force request: %s\n", inv.ToString().c_str());
             }
@@ -3408,65 +3773,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             return error("message getdata size() = %" PRIszu "", vInv.size());
         }
 
-        if (fDebugNet || (vInv.size() != 1))
+        if (fDebugNet)
             printf("received getdata (%" PRIszu " invsz)\n", vInv.size());
 
-        BOOST_FOREACH(const CInv& inv, vInv)
-        {
-            if (fShutdown)
-                return true;
-            if (fDebugNet || (vInv.size() == 1))
-                printf("received getdata for: %s\n", inv.ToString().c_str());
-
-            if (inv.type == MSG_BLOCK)
-            {
-                // Send block from disk
-                map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(inv.hash);
-                if (mi != mapBlockIndex.end())
-                {
-                    CBlock block;
-                    block.ReadFromDisk((*mi).second);
-                    pfrom->PushMessage("block", block);
-
-                    // Trigger them to send a getblocks request for the next batch of inventory
-                    if (inv.hash == pfrom->hashContinue)
-                    {
-                        // ppcoin: send latest proof-of-work block to allow the
-                        // download node to accept as orphan (proof-of-stake 
-                        // block might be rejected by stake connection check)
-                        vector<CInv> vInv;
-                        vInv.push_back(CInv(MSG_BLOCK, GetLastBlockIndex(pindexBest, false)->GetBlockHash()));
-                        pfrom->PushMessage("inv", vInv);
-                        pfrom->hashContinue = 0;
-                    }
-                }
-            }
-            else if (inv.IsKnownType())
-            {
-                // Send stream from relay memory
-                bool pushed = false;
-                {
-                    LOCK(cs_mapRelay);
-                    map<CInv, CDataStream>::iterator mi = mapRelay.find(inv);
-                    if (mi != mapRelay.end()) {
-                        pfrom->PushMessage(inv.GetCommand(), (*mi).second);
-                        pushed = true;
-                    }
-                }
-                if (!pushed && inv.type == MSG_TX) {
-                    CTransaction tx;
-                    if (mempool.lookup(inv.hash, tx)) {
-                        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-                        ss.reserve(1000);
-                        ss << tx;
-                        pfrom->PushMessage("tx", ss);
-                    }
-                }
-            }
-
-            // Track requests for our stuff
-            Inventory(inv.hash);
-        }
+        pfrom->vRecvGetData.insert(pfrom->vRecvGetData.end(), vInv.begin(), vInv.end());
+        ProcessGetData(pfrom);
     }
 
 
@@ -3483,12 +3794,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         if (pindex)
             pindex = pindex->pnext;
         int nLimit = 500;
-        printf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
+        if (fDebugNet)
+            printf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
         for (; pindex; pindex = pindex->pnext)
         {
             if (pindex->GetBlockHash() == hashStop)
             {
-                printf("  getblocks stopping at %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
+                if (fDebugNet)
+                    printf("  getblocks stopping at %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
                 // ppcoin: tell downloading node about the latest block if it's
 
                 if (hashStop != hashBestChain && pindex->GetBlockTime() + nStakeMinAge > pindexBest->GetBlockTime())
@@ -3500,7 +3813,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             {
                 // When this block is requested, we'll send an inv that'll make them
                 // getblocks the next batch of inventory.
-                printf("  getblocks stopping at limit %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
+                if (fDebugNet)
+                    printf("  getblocks stopping at limit %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
                 pfrom->hashContinue = pindex->GetBlockHash();
                 break;
             }
@@ -3547,7 +3861,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
         vector<CBlock> vHeaders;
         int nLimit = 2000;
-        printf("getheaders %d to %s\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str());
+        if (fDebugNet)
+            printf("getheaders %d to %s\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str());
         for (; pindex; pindex = pindex->pnext)
         {
             vHeaders.push_back(pindex->GetBlockHeader());
@@ -3568,6 +3883,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
         CInv inv(MSG_TX, tx.GetHash());
         pfrom->AddInventoryKnown(inv);
+        pfrom->setAskFor.erase(inv.hash);
 
         bool fMissingInputs = false;
         if (tx.AcceptToMemoryPool(txdb, &fMissingInputs))
@@ -3593,7 +3909,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
                     if (orphanTx.AcceptToMemoryPool(txdb, &fMissingInputs2))
                     {
-                        printf("   accepted orphan tx %s\n", orphanTxHash.ToString().substr(0,10).c_str());
+                        if (fDebug)
+                            printf("   accepted orphan tx %s\n", orphanTxHash.ToString().substr(0,10).c_str());
                         RelayTransaction(orphanTx, orphanTxHash);
                         mapAlreadyAskedFor.erase(CInv(MSG_TX, orphanTxHash));
                         vWorkQueue.push_back(orphanTxHash);
@@ -3603,7 +3920,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                     {
                         // invalid orphan
                         vEraseQueue.push_back(orphanTxHash);
-                        printf("   removed invalid orphan tx %s\n", orphanTxHash.ToString().substr(0,10).c_str());
+                        if (fDebug)
+                            printf("   removed invalid orphan tx %s\n", orphanTxHash.ToString().substr(0,10).c_str());
                     }
                 }
             }
@@ -3617,7 +3935,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
             // DoS prevention: do not allow mapOrphanTransactions to grow unbounded
             unsigned int nEvicted = LimitOrphanTxSize(MAX_ORPHAN_TRANSACTIONS);
-            if (nEvicted > 0)
+            if (nEvicted > 0 && fDebug)
                 printf("mapOrphan overflow, removed %u tx\n", nEvicted);
         }
         if (tx.nDoS) pfrom->Misbehaving(tx.nDoS);
@@ -3656,7 +3974,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         // the getaddr message mitigates the attack.
         if (!pfrom->fInbound)
         {
-            printf("Ignoring \"getaddr\" from outbound connection. peer=%s\n", pfrom->addr.ToString().c_str());
+            if (fDebugNet)
+                printf("Ignoring \"getaddr\" from outbound connection. peer=%s\n", pfrom->addr.ToString().c_str());
             return true;
         }
         // Don't return addresses older than nCutOff timestamp
@@ -3749,10 +4068,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             sProblem = "Short payload";
         }
 
-        if (!(sProblem.empty())) {
+        if (!(sProblem.empty()) && fDebugNet) {
             printf("pong %s %s: %s, %" PRIx64" expected, %" PRIx64" received, %" PRIszu " bytes\n"
                 , pfrom->addr.ToString().c_str()
-                , pfrom->strSubVer.c_str()
+                , pfrom->cleanSubVer.c_str()
                 , sProblem.c_str()
                 , pfrom->nPingNonceSent
                 , nonce
@@ -3829,6 +4148,15 @@ bool ProcessMessages(CNode* pfrom)
     //
     bool fOk = true;
 
+    if (!pfrom->vRecvGetData.empty())
+    {
+        LOCK(cs_main);
+        ProcessGetData(pfrom);
+    }
+    // Answer queued requests, in order, before reading further messages.
+    if (!pfrom->vRecvGetData.empty())
+        return fOk;
+
     std::deque<CNetMessage>::iterator it = pfrom->vRecvMsg.begin();
     while (!pfrom->fDisconnect && it != pfrom->vRecvMsg.end()) {
         // Don't bother if send buffer is too full to respond anyway
@@ -3852,7 +4180,8 @@ bool ProcessMessages(CNode* pfrom)
 
         // Scan for message start
         if (memcmp(msg.hdr.pchMessageStart, pchMessageStart, sizeof(pchMessageStart)) != 0) {
-            printf("\n\nPROCESSMESSAGE: INVALID MESSAGESTART\n\n");
+            if (fDebugNet)
+                printf("\n\nPROCESSMESSAGE: INVALID MESSAGESTART\n\n");
             fOk = false;
             break;
         }
@@ -3861,7 +4190,8 @@ bool ProcessMessages(CNode* pfrom)
         CMessageHeader& hdr = msg.hdr;
         if (!hdr.IsValid())
         {
-            printf("\n\nPROCESSMESSAGE: ERRORS IN HEADER %s\n\n\n", hdr.GetCommand().c_str());
+            if (fDebugNet)
+                printf("\n\nPROCESSMESSAGE: ERRORS IN HEADER %s\n\n\n", SanitizeString(hdr.GetCommand()).c_str());
             continue;
         }
         string strCommand = hdr.GetCommand();
@@ -3876,8 +4206,9 @@ bool ProcessMessages(CNode* pfrom)
         memcpy(&nChecksum, &hash, sizeof(nChecksum));
         if (nChecksum != hdr.nChecksum)
         {
-            printf("ProcessMessages(%s, %u bytes) : CHECKSUM ERROR nChecksum=%08x hdr.nChecksum=%08x\n",
-               strCommand.c_str(), nMessageSize, nChecksum, hdr.nChecksum);
+            if (fDebugNet)
+                printf("ProcessMessages(%s, %u bytes) : CHECKSUM ERROR nChecksum=%08x hdr.nChecksum=%08x\n",
+                   strCommand.c_str(), nMessageSize, nChecksum, hdr.nChecksum);
             continue;
         }
 
@@ -3897,12 +4228,14 @@ bool ProcessMessages(CNode* pfrom)
             if (strstr(e.what(), "end of data"))
             {
                 // Allow exceptions from under-length message on vRecv
-                printf("ProcessMessages(%s, %u bytes) : Exception '%s' caught, normally caused by a message being shorter than its stated length\n", strCommand.c_str(), nMessageSize, e.what());
+                if (fDebugNet)
+                    printf("ProcessMessages(%s, %u bytes) : Exception '%s' caught, normally caused by a message being shorter than its stated length\n", strCommand.c_str(), nMessageSize, e.what());
             }
             else if (strstr(e.what(), "size too large"))
             {
                 // Allow exceptions from over-long size
-                printf("ProcessMessages(%s, %u bytes) : Exception '%s' caught\n", strCommand.c_str(), nMessageSize, e.what());
+                if (fDebugNet)
+                    printf("ProcessMessages(%s, %u bytes) : Exception '%s' caught\n", strCommand.c_str(), nMessageSize, e.what());
             }
             else
             {
@@ -3915,8 +4248,11 @@ bool ProcessMessages(CNode* pfrom)
             PrintExceptionContinue(NULL, "ProcessMessages()");
         }
 
-        if (!fRet)
+        if (!fRet && fDebugNet)
             printf("ProcessMessage(%s, %u bytes) FAILED\n", strCommand.c_str(), nMessageSize);
+
+        if (!pfrom->vRecvGetData.empty())
+            break;
     }
 
     // In case the connection got shut down, its receive buffer was wiped
@@ -4095,7 +4431,16 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                     pto->PushMessage("getdata", vGetData);
                     vGetData.clear();
                 }
-                mapAlreadyAskedFor[inv] = nNow;
+                limitedmap<CInv, int64_t>::const_iterator it = mapAlreadyAskedFor.find(inv);
+                if (it != mapAlreadyAskedFor.end())
+                    mapAlreadyAskedFor.update(it, nNow);
+                else
+                    mapAlreadyAskedFor.insert(std::make_pair(inv, nNow));
+            }
+            else
+            {
+                // If we're not going to ask, don't expect a response.
+                pto->setAskFor.erase(inv.hash);
             }
             pto->mapAskFor.erase(pto->mapAskFor.begin());
         }

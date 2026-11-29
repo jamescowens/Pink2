@@ -377,6 +377,17 @@ void ParseString(const string& str, char c, vector<string>& v)
 }
 
 
+static const string SafeChars("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,;-_/:?@()");
+
+string SanitizeString(const string& str)
+{
+    string strResult;
+    for (string::size_type i = 0; i < str.size(); i++)
+        if (SafeChars.find(str[i]) != string::npos)
+            strResult.push_back(str[i]);
+    return strResult;
+}
+
 string FormatMoney(int64_t n, bool fPlus)
 {
     // Note: not using straight sprintf here because we do NOT want

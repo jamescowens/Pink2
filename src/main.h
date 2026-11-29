@@ -27,7 +27,15 @@ static const unsigned int MAX_BLOCK_SIZE = 1000000;
 static const unsigned int MAX_BLOCK_SIZE_GEN = MAX_BLOCK_SIZE/2;
 static const unsigned int MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE/50;
 static const unsigned int MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE/100;
+/** Blocks from peers held while their parent is unknown: at most this many,
+ *  and at most this many bytes in all. A node far behind also holds the new
+ *  blocks relayed to it while it catches up; past the limit those are
+ *  fetched again in order. */
+static const unsigned int MAX_ORPHAN_BLOCKS = 1000;
+static const unsigned int MAX_ORPHAN_BLOCKS_SIZE = 50 * 1000 * 1000;
 static const unsigned int MAX_INV_SZ = 50000;
+/** Maximum length of the subversion string kept for a peer */
+static const unsigned int MAX_SUBVERSION_LENGTH = 256;
 static const unsigned int MIN_PEERS = 7; // Require a good connection to the network for staking.
 static const unsigned int nHalvingPoint = 2;
 static const int64_t MIN_TX_FEE = 10000;
@@ -123,6 +131,12 @@ bool IsInitialBlockDownload();
 std::string GetWarnings(std::string strFor);
 bool GetTransaction(const uint256 &hash, CTransaction &tx, uint256 &hashBlock);
 uint256 WantedByOrphan(const CBlock* pblockOrphan);
+void ResetBlockLocatorCache();
+CBlock* AddOrphanBlock(const CBlock& block, const std::vector<unsigned char>& vSource);
+bool EraseOrphanBlock(const uint256& hash);
+void ConnectOrphanBlocks(const uint256& hashParent, bool (*fnAccept)(CBlock* pblock));
+uint64_t GetOrphanBlocksSize();
+unsigned int GetOrphanBlocksCount();
 const CBlockIndex* GetLastBlockIndex(const CBlockIndex* pindex, bool fProofOfStake);
 const CBlockIndex* GetLastBlockIndex2(const CBlockIndex* pindex, bool fFlashStake);
 void StakeMiner(CWallet *pwallet);
@@ -1501,22 +1515,9 @@ public:
         return vHave.empty();
     }
 
-    void Set(const CBlockIndex* pindex)
-    {
-        vHave.clear();
-        int nStep = 1;
-        while (pindex)
-        {
-            vHave.push_back(pindex->GetBlockHash());
-
-            // Exponentially larger steps back
-            for (int i = 0; pindex && i < nStep; i++)
-                pindex = pindex->pprev;
-            if (vHave.size() > 10)
-                nStep *= 2;
-        }
-        vHave.push_back((!fTestNet ? hashGenesisBlock : hashGenesisBlockTestNet));
-    }
+    // The hashes of pindex and of its ancestors 1, 2, ... 10 blocks back, then
+    // at exponentially larger steps, then the genesis block (main.cpp).
+    void Set(const CBlockIndex* pindex);
 
     int GetDistanceBack()
     {

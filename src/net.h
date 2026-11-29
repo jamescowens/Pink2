@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #endif
 
+#include "limitedmap.h"
 #include "mruset.h"
 #include "netbase.h"
 #include "protocol.h"
@@ -28,6 +29,21 @@ static const int PING_INTERVAL = 2 * 60;
 /** Time after which to disconnect, after waiting for a ping response (or inactivity). */
 static const int TIMEOUT_INTERVAL = 20 * 60;
 
+/** Maximum number of pending requests per peer (mapAskFor), and of items in mapAlreadyAskedFor (the MAX_INV_SZ of main.h). */
+static const unsigned int MAPASKFOR_MAX_SZ = 50000;
+/** Maximum number of distinct transactions a peer can have requests pending for (setAskFor). */
+static const unsigned int SETASKFOR_MAX_SZ = 2 * MAPASKFOR_MAX_SZ;
+/** Maximum number of addresses queued to send to one peer. */
+static const unsigned int MAX_ADDR_TO_SEND = 1000;
+/** Maximum number of transaction inventory items queued to send to one peer; blocks are always queued. */
+static const unsigned int MAX_INV_TO_SEND = 50000;
+/** Maximum number of inbound connections from one address; loopback, where an onion service's inbound connections arrive, is not limited. */
+static const int MAX_INBOUND_PER_ADDRESS = 4;
+/** Banned addresses held at most; past that the ban that ends soonest gives way. */
+static const unsigned int MAX_BANNED_ADDRESSES = 10000;
+/** Seconds between sweeps of the bans that have ended. */
+static const int64_t BANNED_SWEEP_INTERVAL = 60;
+
 inline unsigned int ReceiveFloodSize() { return 1000*GetArg("-maxreceivebuffer", 5*1000); }
 inline unsigned int SendBufferSize() { return 1000*GetArg("-maxsendbuffer", 1*1000); }
 
@@ -36,6 +52,7 @@ bool RecvLine(SOCKET hSocket, std::string& strLine);
 bool GetMyExternalIP(CNetAddr& ipRet);
 void AddressCurrentlyConnected(const CService& addr);
 CNode* FindNode(const CNetAddr& ip);
+bool InboundFromAddressAllowed(const CNetAddr& addr);
 CNode* FindNode(const std::string& addrName);
 CNode* FindNode(const CService& ip);
 CNode* ConnectNode(CAddress addrConnect, const char *strDest = NULL);
@@ -109,7 +126,7 @@ extern CCriticalSection cs_vNodes;
 extern std::map<CInv, CDataStream> mapRelay;
 extern std::deque<std::pair<int64_t, CInv> > vRelayExpiration;
 extern CCriticalSection cs_mapRelay;
-extern std::map<CInv, int64_t> mapAlreadyAskedFor;
+extern limitedmap<CInv, int64_t> mapAlreadyAskedFor;
 
 extern std::vector<std::string> vAddedNodes;
 extern CCriticalSection cs_vAddedNodes;
@@ -128,7 +145,7 @@ public:
     int64_t nTimeConnected;
     std::string addrName;
     int nVersion;
-    std::string strSubVer;
+    std::string cleanSubVer;
     bool fInbound;
     int nStartingHeight;
     int nMisbehavior;
@@ -219,6 +236,7 @@ public:
 
     std::deque<CNetMessage> vRecvMsg;
     CCriticalSection cs_vRecvMsg;
+    std::deque<CInv> vRecvGetData; // requests not yet answered; guarded by cs_vRecvMsg
     int nRecvVersion;
 
     int64_t nLastSend;
@@ -233,7 +251,9 @@ public:
     std::string addrName;
     CService addrLocal;
     int nVersion;
-    std::string strSubVer;
+    // The peer's subversion, at most MAX_SUBVERSION_LENGTH bytes as received;
+    // cleanSubVer is strSubVer with only SafeChars, for logs and RPC.
+    std::string strSubVer, cleanSubVer;
     bool fOneShot;
     bool fClient;
     bool fInbound;
@@ -268,6 +288,7 @@ public:
     std::vector<CInv> vInventoryToSend;
     CCriticalSection cs_inventory;
     std::multimap<int64_t, CInv> mapAskFor;
+    std::set<uint256> setAskFor;
 
     SecMsgNode smsgData;
 
@@ -296,6 +317,7 @@ public:
         addrName = addrNameIn == "" ? addr.ToStringIPPort() : addrNameIn;
         nVersion = 0;
         strSubVer = "";
+        cleanSubVer = "";
         fOneShot = false;
         fClient = false; // set by version message
         fInbound = fInboundIn;
@@ -394,7 +416,12 @@ public:
         // SendMessages will filter it again for knowns that were added
         // after addresses were pushed.
         if (addr.IsValid() && !setAddrKnown.count(addr))
-            vAddrToSend.push_back(addr);
+        {
+            if (vAddrToSend.size() >= MAX_ADDR_TO_SEND)
+                vAddrToSend[GetRand(vAddrToSend.size())] = addr;
+            else
+                vAddrToSend.push_back(addr);
+        }
     }
 
 
@@ -410,16 +437,33 @@ public:
     {
         {
             LOCK(cs_inventory);
-            if (!setInventoryKnown.count(inv))
+            if (!setInventoryKnown.count(inv) && (inv.type == MSG_BLOCK || vInventoryToSend.size() < MAX_INV_TO_SEND))
                 vInventoryToSend.push_back(inv);
         }
     }
 
     void AskFor(const CInv& inv)
     {
+        if (mapAskFor.size() > MAPASKFOR_MAX_SZ)
+            return;
+        // A peer may not have multiple non-responded queue positions for a
+        // single transaction. Blocks are not deduplicated here.
+        if (inv.type == MSG_TX)
+        {
+            if (setAskFor.size() > SETASKFOR_MAX_SZ)
+                return;
+            if (!setAskFor.insert(inv.hash).second)
+                return;
+        }
+
         // We're using mapAskFor as a priority queue,
         // the key is the earliest time the request can be sent
-        int64_t& nRequestTime = mapAlreadyAskedFor[inv];
+        int64_t nRequestTime;
+        limitedmap<CInv, int64_t>::const_iterator it = mapAlreadyAskedFor.find(inv);
+        if (it != mapAlreadyAskedFor.end())
+            nRequestTime = it->second;
+        else
+            nRequestTime = 0;
         if (fDebugNet)
             printf("askfor %s   %" PRId64 " (%s)\n", inv.ToString().c_str(), nRequestTime, DateTimeStrFormat("%H:%M:%S", nRequestTime/1000000).c_str());
 
@@ -432,6 +476,10 @@ public:
 
         // Each retry is 2 minutes after the last
         nRequestTime = std::max(nRequestTime + 2 * 60 * 1000000, nNow);
+        if (it != mapAlreadyAskedFor.end())
+            mapAlreadyAskedFor.update(it, nRequestTime);
+        else
+            mapAlreadyAskedFor.insert(std::make_pair(inv, nRequestTime));
         mapAskFor.insert(std::make_pair(nRequestTime, inv));
     }
 
@@ -679,6 +727,8 @@ public:
     // new code.
     static void ClearBanned(); // needed for unit testing
     static bool IsBanned(CNetAddr ip);
+    static void Ban(const CNetAddr& addr, int64_t nBanUntil);
+    static unsigned int GetBannedCount();
     bool Misbehaving(int howmuch); // 1 == a little, 100 == a lot
     void copyStats(CNodeStats &stats);
     
