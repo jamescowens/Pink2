@@ -2795,6 +2795,27 @@ bool CBlock::CheckBlock(bool fCheckPOW, bool fCheckMerkleRoot, bool fCheckSig) c
     return true;
 }
 
+CBlockIndex* GetSpendingBlock(const CTxIndex& txindex, unsigned int n)
+{
+    if (n >= txindex.vSpent.size() || txindex.vSpent[n].IsNull())
+        return NULL;
+    CBlock block;
+    if (!block.ReadFromDisk(txindex.vSpent[n].nFile, txindex.vSpent[n].nBlockPos, false))
+        return NULL;
+    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(block.GetHash());
+    return mi == mapBlockIndex.end() ? NULL : mi->second;
+}
+
+bool IsSpentInAncestry(const CBlockIndex* pindexPrev, const CBlockIndex* pindexSpend)
+{
+    if (!pindexSpend || !pindexSpend->IsInMainChain())
+        return false;
+    const CBlockIndex* pindexFork = pindexPrev;
+    while (pindexFork && !pindexFork->IsInMainChain())
+        pindexFork = pindexFork->pprev;
+    return pindexFork && pindexSpend->nHeight <= pindexFork->nHeight;
+}
+
 bool CBlock::AcceptBlock()
 {
     AssertLockHeld(cs_main);
@@ -2853,6 +2874,22 @@ bool CBlock::AcceptBlock()
             if (fDebug)
                 printf("AcceptBlock() : block %s: proof hash %s\n", hash.ToString().c_str(), p->ToString().c_str());
             hashProof = *p;
+        }
+
+        // Refuse a stake whose coin is spent in the main chain at or below the
+        // block's fork point, the newest main-chain block among its ancestors.
+        // Those blocks are the block's own ancestry, so no chain that holds
+        // the block can connect it, and refusing it changes no chain a node
+        // adopts.
+        const COutPoint& prevoutStake = vtx[1].vin[0].prevout;
+        CTxDB txdb("r");
+        CTxIndex txindexStake;
+        if (txdb.ReadTxIndex(prevoutStake.hash, txindexStake))
+        {
+            const CBlockIndex* pindexSpend = GetSpendingBlock(txindexStake, prevoutStake.n);
+            if (IsSpentInAncestry(pindexPrev, pindexSpend))
+                return DoS(1, error("AcceptBlock() : block %s stakes coin %s:%u, spent at height %d, at or below its fork point",
+                                    hash.ToString().c_str(), prevoutStake.hash.ToString().c_str(), prevoutStake.n, pindexSpend->nHeight));
         }
     }
     // PoW is checked in CheckBlock()
@@ -3064,40 +3101,6 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         return pblock2 != NULL;
     }
 
-
-    // Get prev block index (we do this twice, once here and once in acceptblock. Rewrite better later)
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(pblock->hashPrevBlock);
-    if (mi == mapBlockIndex.end())
-        return pblock->DoS(10, error("ProcessBlock() : prev block not found"));
-    CBlockIndex* pindexPrev = (*mi).second;
-    int nHeight = pindexPrev->nHeight+1;
-
-    // If a block is trying to replace our best tip, we will only consider it accetible if ALL of the blocks that it is
-    // trying to replace have less than desirable spacing or our best blocks are less than 2 minutes seconds old.
-    int64_t nNow = GetAdjustedTime();
-    int heightDiff = pindexBest->nHeight - nHeight;
-    if(pindexBest->nTime < nTimeV221 && heightDiff > -1 && !Checkpoints::WantedByPendingSyncCheckpoint(hash)) {  //  Tuesday, September 19, 2018 7:00:00 AM UTC, can get rid of the time after the fork as it only applies to live blockchain updates.
-        printf("We're checking this one out. \n");
-        CBlockIndex *pindexBestCheck;
-        for (pindexBestCheck = pindexBest ; pindexBestCheck->nHeight + 1 > nHeight; pindexBestCheck = pindexBestCheck->pprev)
-        {
-            CBlockIndex* pindexCPrev = pindexBestCheck->pprev;
-            CBlockIndex* pindexCPrevPrev = pindexBestCheck->pprev->pprev;
-            if (pindexBestCheck->nTime < nNow - 120 && (pindexBestCheck->nTime > pindexCPrev->nTime + 30 || pindexBestCheck->nTime > pindexCPrevPrev->nTime + 60)){
-                printf("Checked block %s, nTime=%" PRIu64", prev->nTime=%" PRIu64", prev->prev->nTime=%" PRIu64"\n", pindexBestCheck->GetBlockHash().GetHex().c_str(), (uint64_t)pindexBestCheck->nTime, (uint64_t)pindexCPrev->nTime, (uint64_t)pindexCPrevPrev->nTime);
-                return pblock->DoS(100, error("AcceptBlock() : Too Late to commit block. We already have acceptable blocks for this height. (bestcheck) \n"));
-            }
-            printf("Checked block %s, nTime=%" PRIu64", prev->nTime=%" PRIu64", prev->prev->nTime=%" PRIu64"\n", pindexBestCheck->GetBlockHash().GetHex().c_str(), (uint64_t)pindexBestCheck->nTime, (uint64_t)pindexCPrev->nTime, (uint64_t)pindexCPrevPrev->nTime);
-        }
-
-        if (pindexBest->nTime < nNow - 120)
-        {
-            if (IsFlashStake(pindexBest->nTime) && pindexBestCheck->nTime < pindexBest->nTime - ((pindexBest->nHeight - pindexBestCheck->nHeight) * 30))
-                return pblock->DoS(100, error("AcceptBlock() : Too Late to commit block. We already have acceptable blocks for this height. (overall)\n"));
-            else if (pindexBestCheck->nTime < pindexBest->nTime - ((pindexBest->nHeight - pindexBestCheck->nHeight) * 60))
-                return pblock->DoS(100, error("AcceptBlock() : Too Late to commit block. We already have acceptable blocks for this height. (overall)\n"));
-        }
-    }
 
     // Store to disk
     if (!pblock->AcceptBlock())

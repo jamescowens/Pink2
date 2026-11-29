@@ -509,7 +509,7 @@ std::string HelpMessage()
         "  -staking               " + _("Stake your coins to support network and gain reward (default: 1)") + "\n" +
         "  -minstakepeers=<n>     " + _("Minimum number of connected peers before staking starts (default: 7)") + "\n" +
         "  -synctime              " + _("Sync time with other nodes. Disable if time on your system is precise e.g. syncing with NTP (default: 1)") + "\n" +
-        "  -checkpoint            " + _("Add new checkpoint to hardcoded list") + "\n" +
+        "  -checkpoint=<n>,<hash> " + _("Refuse any block other than <hash> at height <n>") + "\n" +
         "  -cppolicy              " + _("Sync checkpoints policy (default: strict)") + "\n" +
         "  -banscore=<n>          " + _("Threshold for disconnecting misbehaving peers (default: 100)") + "\n" +
         "  -bantime=<n>           " + _("Number of seconds to keep misbehaving peers from reconnecting (default: 86400)") + "\n" +
@@ -664,7 +664,7 @@ bool AppInit2(boost::thread_group& threadGroup)
     nNodeLifespan = GetArg("-addrlifespan", 7);
     fUseFastIndex = GetBoolArg("-fastindex", true);
 
-    // Parses and adds configurable checkpoints.
+    // Parses the -checkpoint options, which CheckHardened enforces.
     Checkpoints::GetCheckpointsFromConfig();
 
     CheckpointsMode = Checkpoints::STRICT;

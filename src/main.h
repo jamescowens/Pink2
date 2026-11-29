@@ -149,6 +149,15 @@ uint64_t GetOrphanBlocksSize();
 unsigned int GetOrphanBlocksCount();
 const CBlockIndex* GetLastBlockIndex(const CBlockIndex* pindex, bool fProofOfStake);
 const CBlockIndex* GetLastBlockIndex2(const CBlockIndex* pindex, bool fFlashStake);
+/** The indexed block holding the transaction that spends output n of the
+ * transaction txindex describes, found by reading its header from the block
+ * file; NULL when the output is unspent or the block cannot be read or is not
+ * indexed. */
+CBlockIndex* GetSpendingBlock(const CTxIndex& txindex, unsigned int n);
+/** True when pindexSpend is in the main chain at or below the fork point of a
+ * block whose parent is pindexPrev: the newest main-chain block among the
+ * block's ancestors. */
+bool IsSpentInAncestry(const CBlockIndex* pindexPrev, const CBlockIndex* pindexSpend);
 void StakeMiner(CWallet *pwallet);
 void ResendWalletTransactions(bool fForce = false);
 void GetModTrust(CBigNum &bnModTrust, CBigNum &bnTarget, CBlockIndex &pindexBase, const unsigned int nBlockTime, bool isPos, bool isNew);

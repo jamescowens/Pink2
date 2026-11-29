@@ -53,6 +53,12 @@ namespace Checkpoints
         (3063000, uint256("0xd86b8cf55ed4ef9bfbebb6edf12dbec3914552d59b32f32dd52d339fd966e341"))
     ;
 
+    // Checkpoints from -checkpoint. Like the lock-in table, they are read by
+    // CheckHardened alone: a configured entry refuses any other block at its
+    // height, and does nothing else. -checkpoint applies on mainnet and on
+    // testnet.
+    static MapCheckpoints mapConfigured;
+
     // TestNet has no checkpoints
     static MapCheckpoints mapCheckpointsTestnet =
         boost::assign::map_list_of
@@ -76,7 +82,7 @@ namespace Checkpoints
                 getline(ss, tempStr, ',');
                 uint256 hashCheckpoint(tempStr);
 
-                mapCheckpoints.insert(pair<int, uint256>(nBlockNum, hashCheckpoint));
+                mapConfigured.insert(pair<int, uint256>(nBlockNum, hashCheckpoint));
             }
         }
     }
@@ -93,6 +99,9 @@ namespace Checkpoints
             i = mapLockIn.find(nHeight);
             if (i != mapLockIn.end() && hash != i->second) return false;
         }
+
+        i = mapConfigured.find(nHeight);
+        if (i != mapConfigured.end() && hash != i->second) return false;
         return true;
     }
 
