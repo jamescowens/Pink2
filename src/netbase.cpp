@@ -154,6 +154,26 @@ bool LookupNumeric(const char *pszName, CService& addr, int portDefault)
     return Lookup(pszName, addr, portDefault, false);
 }
 
+// A proxy answers a CONNECT only once it has reached the destination (for an
+// onion service, once the circuit is built), which can take longer than a
+// direct connect: a handshake waits at least this many ms.
+int nSocksHandshakeTimeout = 20 * 1000;
+
+// Bound each send and recv of a proxy handshake to nTimeout ms. nTimeout 0
+// removes the bound again.
+static void SetSocketTimeouts(SOCKET hSocket, int nTimeout)
+{
+#ifdef WIN32
+    DWORD tv = nTimeout;
+#else
+    struct timeval tv;
+    tv.tv_sec = nTimeout / 1000;
+    tv.tv_usec = (nTimeout % 1000) * 1000;
+#endif
+    setsockopt(hSocket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(hSocket, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+}
+
 bool static Socks4(const CService &addrDest, SOCKET& hSocket)
 {
     printf("SOCKS4 connecting %s\n", addrDest.ToString().c_str());
@@ -283,7 +303,7 @@ bool static Socks5(string strDest, int port, SOCKET& hSocket)
                 closesocket(hSocket);
                 return error("Error reading from proxy");
             }
-            int nRecv = pchRet3[0];
+            int nRecv = (unsigned char)pchRet3[0];
             ret = recv(hSocket, pchRet3, nRecv, 0) != nRecv;
             break;
         }
@@ -476,6 +496,7 @@ bool ConnectSocket(const CService &addrDest, SOCKET& hSocketRet, int nTimeout)
         return false;
 
     // do socks negotiation
+    SetSocketTimeouts(hSocket, std::max(nTimeout, nSocksHandshakeTimeout));
     switch (proxy.second) {
     case 4:
         if (!Socks4(addrDest, hSocket))
@@ -489,6 +510,7 @@ bool ConnectSocket(const CService &addrDest, SOCKET& hSocketRet, int nTimeout)
         closesocket(hSocket);
         return false;
     }
+    SetSocketTimeouts(hSocket, 0);
 
     hSocketRet = hSocket;
     return true;
@@ -516,6 +538,7 @@ bool ConnectSocketByName(CService &addr, SOCKET& hSocketRet, const char *pszDest
     if (!ConnectSocketDirectly(nameproxy.first, hSocket, nTimeout))
         return false;
 
+    SetSocketTimeouts(hSocket, std::max(nTimeout, nSocksHandshakeTimeout));
     switch(nameproxy.second) {
         default:
         case 4:
@@ -526,6 +549,7 @@ bool ConnectSocketByName(CService &addr, SOCKET& hSocketRet, const char *pszDest
                 return false;
             break;
     }
+    SetSocketTimeouts(hSocket, 0);
 
     hSocketRet = hSocket;
     return true;
