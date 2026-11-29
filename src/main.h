@@ -26,7 +26,14 @@ class CNode;
 static const unsigned int MAX_BLOCK_SIZE = 1000000;
 static const unsigned int MAX_BLOCK_SIZE_GEN = MAX_BLOCK_SIZE/2;
 static const unsigned int MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE/50;
-static const unsigned int MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE/100;
+/** Transactions whose inputs are unknown held at most (each at most 5,000 bytes). */
+static const unsigned int MAX_ORPHAN_TRANSACTIONS = 1000;
+/** Seconds a transaction whose inputs are unknown is held. */
+static const int64_t ORPHAN_TX_EXPIRE_TIME = 20 * 60;
+/** Seconds between sweeps for held transactions past that time. */
+static const int64_t ORPHAN_TX_EXPIRE_INTERVAL = 5 * 60;
+/** Largest transaction the memory pool takes: a staker's default block size. */
+static const unsigned int MAX_STANDARD_TX_SIZE = MAX_BLOCK_SIZE_GEN/2;
 /** Blocks from peers held while their parent is unknown: at most this many,
  *  and at most this many bytes in all. A node far behind also holds the new
  *  blocks relayed to it while it catches up; past the limit those are
@@ -133,6 +140,9 @@ bool GetTransaction(const uint256 &hash, CTransaction &tx, uint256 &hashBlock);
 uint256 WantedByOrphan(const CBlock* pblockOrphan);
 void ResetBlockLocatorCache();
 CBlock* AddOrphanBlock(const CBlock& block, const std::vector<unsigned char>& vSource);
+bool AddOrphanTx(const CTransaction& tx, const std::vector<unsigned char>& vSource);
+unsigned int GetOrphanTxCount(const std::vector<unsigned char>& vSource);
+void ClearOrphanTx();
 bool EraseOrphanBlock(const uint256& hash);
 void ConnectOrphanBlocks(const uint256& hashParent, bool (*fnAccept)(CBlock* pblock));
 uint64_t GetOrphanBlocksSize();
@@ -436,6 +446,9 @@ enum GetMinFee_mode
 };
 
 typedef std::map<uint256, std::pair<CTxIndex, CTransaction> > MapPrevTx;
+bool AnyInputAlreadySpent(const CTransaction& tx, const MapPrevTx& inputs);
+bool IsRecentlyRejectedTx(const uint256& hash);
+void AddRecentlyRejectedTx(const uint256& hash);
 
 /** The basic transaction that is broadcasted on the network and contained in
  * blocks.  A transaction can contain multiple inputs and outputs.
@@ -1600,6 +1613,8 @@ public:
     bool addUnchecked(const uint256& hash, CTransaction &tx);
     bool remove(const CTransaction &tx, bool fRecursive = false);
     bool removeConflicts(const CTransaction &tx);
+    void removeForBlock(const std::vector<CTransaction>& vtx);
+    void removeSpendersOf(CTxDB& txdb, const CTransaction& tx);
     void clear();
     void queryHashes(std::vector<uint256>& vtxid);
 

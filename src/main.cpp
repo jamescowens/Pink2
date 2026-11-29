@@ -15,6 +15,7 @@
 #include "stakeproofs.h"
 #include "smessage.h"
 #include "time.h"
+#include <functional>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
@@ -219,8 +220,89 @@ void ResendWalletTransactions(bool fForce)
 // mapOrphanTransactions
 //
 
-bool AddOrphanTx(const CTransaction& tx)
+// Held transactions are accounted to the network group of the peer that sent
+// them, and each is held for at most ORPHAN_TX_EXPIRE_TIME.
+struct COrphanTxEntry
 {
+    std::vector<unsigned char> vSource;
+    unsigned int nIndex; // in its source's vHash
+    int64_t nTimeExpire;
+};
+static map<uint256, COrphanTxEntry> mapOrphanTxEntries;
+// A source's held transactions, in no order (so that a random one is a
+// uniform pick), and a random number that orders sources holding the same
+// count.
+struct COrphanTxSource
+{
+    std::vector<uint256> vHash;
+    uint64_t nTieBreak;
+};
+static map<std::vector<unsigned char>, COrphanTxSource> mapOrphanTxSources;
+// The sources by how many they hold, the most first.
+typedef std::pair<unsigned int, std::pair<uint64_t, std::vector<unsigned char> > > OrphanTxSourceRank;
+static set<OrphanTxSourceRank, std::greater<OrphanTxSourceRank> > setOrphanTxSourceRanks;
+static int64_t nNextOrphanTxSweep = 0;
+
+static OrphanTxSourceRank RankOf(const std::vector<unsigned char>& vSource, const COrphanTxSource& source)
+{
+    return OrphanTxSourceRank(source.vHash.size(), std::make_pair(source.nTieBreak, vSource));
+}
+
+static bool EraseOrphanTx(uint256 hash);
+
+// The held transaction to give way for one more from vSource: a random one of
+// the other source that holds the most, if it holds at least as many as
+// vSource would with one more, and otherwise a random one of vSource's own.
+// So no source takes room from one that holds less, and many sources holding
+// one each still leave room. Returns 0 if there is none.
+static uint256 OrphanTxToGiveWay(const std::vector<unsigned char>& vSource)
+{
+    map<std::vector<unsigned char>, COrphanTxSource>::iterator itFrom = mapOrphanTxSources.find(vSource);
+    unsigned int nSender = 1 + (itFrom != mapOrphanTxSources.end() ? itFrom->second.vHash.size() : 0);
+    map<std::vector<unsigned char>, COrphanTxSource>::iterator itTake = itFrom;
+    BOOST_FOREACH(const OrphanTxSourceRank& rank, setOrphanTxSourceRanks)
+    {
+        if (rank.second.second == vSource)
+            continue;
+        if (rank.first >= nSender)
+            itTake = mapOrphanTxSources.find(rank.second.second);
+        break;
+    }
+    if (itTake == mapOrphanTxSources.end() || itTake->second.vHash.empty())
+        return 0;
+    const std::vector<uint256>& vHash = itTake->second.vHash;
+    return vHash[GetRand(vHash.size())];
+}
+
+// Erases every held transaction past its time, at most once per
+// ORPHAN_TX_EXPIRE_INTERVAL. When the clock steps back by more than that
+// interval the sweep runs at once, and a time further ahead than
+// ORPHAN_TX_EXPIRE_TIME counts as past.
+static void ExpireOrphanTx()
+{
+    AssertLockHeld(cs_main);
+    int64_t nNow = GetTime();
+    if (nNextOrphanTxSweep > nNow + ORPHAN_TX_EXPIRE_INTERVAL)
+        nNextOrphanTxSweep = nNow;
+    if (nNow < nNextOrphanTxSweep)
+        return;
+    nNextOrphanTxSweep = nNow + ORPHAN_TX_EXPIRE_INTERVAL;
+    vector<uint256> vExpired;
+    for (map<uint256, COrphanTxEntry>::iterator it = mapOrphanTxEntries.begin(); it != mapOrphanTxEntries.end(); ++it)
+        if (it->second.nTimeExpire <= nNow || it->second.nTimeExpire - nNow > ORPHAN_TX_EXPIRE_TIME)
+            vExpired.push_back(it->first);
+    BOOST_FOREACH(const uint256& hash, vExpired)
+        EraseOrphanTx(hash);
+    if (fDebug && !vExpired.empty())
+        printf("expired %" PRIszu " orphan tx\n", vExpired.size());
+}
+
+// Holds a transaction whose inputs are unknown. vSource is the sending peer's
+// network group. A full store makes room as OrphanTxToGiveWay says. Returns
+// whether the transaction is held.
+bool AddOrphanTx(const CTransaction& tx, const std::vector<unsigned char>& vSource)
+{
+    AssertLockHeld(cs_main);
     uint256 hash = tx.GetHash();
     if (mapOrphanTransactions.count(hash))
         return false;
@@ -230,8 +312,8 @@ bool AddOrphanTx(const CTransaction& tx)
     // large transaction with a missing parent then we assume
     // it will rebroadcast it later, after the parent transaction(s)
     // have been mined or received.
-    // 10,000 orphans, each of which is at most 5,000 bytes big is
-    // at most 500 megabytes of orphans:
+    // 1,000 orphans, each of which is at most 5,000 bytes big, is at
+    // most 5 megabytes of orphans:
 
     size_t nSize = tx.GetSerializeSize(SER_NETWORK, CTransaction::CURRENT_VERSION);
 
@@ -242,9 +324,32 @@ bool AddOrphanTx(const CTransaction& tx)
         return false;
     }
 
+    ExpireOrphanTx();
+    while (mapOrphanTransactions.size() >= MAX_ORPHAN_TRANSACTIONS)
+    {
+        uint256 hashGiveWay = OrphanTxToGiveWay(vSource);
+        if (hashGiveWay == 0 || !EraseOrphanTx(hashGiveWay))
+            return false; // the accounting disagrees with the store: hold nothing more
+    }
+
     mapOrphanTransactions[hash] = tx;
     BOOST_FOREACH(const CTxIn& txin, tx.vin)
         mapOrphanTransactionsByPrev[txin.prevout.hash].insert(hash);
+
+    COrphanTxEntry& entry = mapOrphanTxEntries[hash];
+    entry.vSource = vSource;
+    entry.nTimeExpire = GetTime() + ORPHAN_TX_EXPIRE_TIME;
+    map<std::vector<unsigned char>, COrphanTxSource>::iterator is = mapOrphanTxSources.find(vSource);
+    if (is == mapOrphanTxSources.end())
+    {
+        is = mapOrphanTxSources.insert(make_pair(vSource, COrphanTxSource())).first;
+        is->second.nTieBreak = GetRand(std::numeric_limits<uint64_t>::max());
+    }
+    else
+        setOrphanTxSourceRanks.erase(RankOf(vSource, is->second));
+    entry.nIndex = is->second.vHash.size();
+    is->second.vHash.push_back(hash);
+    setOrphanTxSourceRanks.insert(RankOf(vSource, is->second));
 
     if (fDebug)
         printf("stored orphan tx %s (mapsz %" PRIszu ")\n", hash.ToString().substr(0,10).c_str(),
@@ -252,11 +357,36 @@ bool AddOrphanTx(const CTransaction& tx)
     return true;
 }
 
-void static EraseOrphanTx(uint256 hash)
+// Returns whether the transaction was held.
+static bool EraseOrphanTx(uint256 hash)
 {
     map<uint256, CTransaction>::iterator it = mapOrphanTransactions.find(hash);
     if (it == mapOrphanTransactions.end())
-        return;
+        return false;
+    map<uint256, COrphanTxEntry>::iterator ie = mapOrphanTxEntries.find(hash);
+    if (ie != mapOrphanTxEntries.end())
+    {
+        map<std::vector<unsigned char>, COrphanTxSource>::iterator is = mapOrphanTxSources.find(ie->second.vSource);
+        if (is != mapOrphanTxSources.end())
+        {
+            setOrphanTxSourceRanks.erase(RankOf(is->first, is->second));
+            std::vector<uint256>& vHash = is->second.vHash;
+            unsigned int nIndex = ie->second.nIndex;
+            if (nIndex < vHash.size() && vHash[nIndex] == hash)
+            {
+                // Move the last one into its place.
+                vHash[nIndex] = vHash.back();
+                vHash.pop_back();
+                if (nIndex < vHash.size())
+                    mapOrphanTxEntries[vHash[nIndex]].nIndex = nIndex;
+            }
+            if (vHash.empty())
+                mapOrphanTxSources.erase(is);
+            else
+                setOrphanTxSourceRanks.insert(RankOf(is->first, is->second));
+        }
+        mapOrphanTxEntries.erase(ie);
+    }
     BOOST_FOREACH(const CTxIn& txin, it->second.vin)
     {
         map<uint256, set<uint256> >::iterator itPrev = mapOrphanTransactionsByPrev.find(txin.prevout.hash);
@@ -267,6 +397,23 @@ void static EraseOrphanTx(uint256 hash)
             mapOrphanTransactionsByPrev.erase(itPrev);
     }
     mapOrphanTransactions.erase(it);
+    return true;
+}
+
+unsigned int GetOrphanTxCount(const std::vector<unsigned char>& vSource)
+{
+    map<std::vector<unsigned char>, COrphanTxSource>::iterator it = mapOrphanTxSources.find(vSource);
+    return it == mapOrphanTxSources.end() ? 0 : it->second.vHash.size();
+}
+
+// Lets go of every held transaction and the sweep time (for tests).
+void ClearOrphanTx()
+{
+    AssertLockHeld(cs_main);
+    while (!mapOrphanTransactions.empty())
+        if (!EraseOrphanTx(mapOrphanTransactions.begin()->first))
+            break;
+    nNextOrphanTxSweep = 0;
 }
 
 unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans)
@@ -279,7 +426,8 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans)
         map<uint256, CTransaction>::iterator it = mapOrphanTransactions.lower_bound(randomhash);
         if (it == mapOrphanTransactions.end())
             it = mapOrphanTransactions.begin();
-        EraseOrphanTx(it->first);
+        if (!EraseOrphanTx(it->first))
+            break;
         ++nEvicted;
     }
     return nEvicted;
@@ -543,7 +691,7 @@ bool CTransaction::CheckTransaction() const
     BOOST_FOREACH(const CTxIn& txin, vin)
     {
         if (vInOutPoints.count(txin.prevout))
-            return false;
+            return DoS(100, error("CTransaction::CheckTransaction() : duplicate inputs"));
         vInOutPoints.insert(txin.prevout);
     }
 
@@ -592,6 +740,23 @@ int64_t CTransaction::GetMinFee(unsigned int nBlockSize, enum GetMinFee_mode mod
 }
 
 
+// True when an input spends an output that the chain shows as spent. The
+// pool checks it before any signature; an input out of range is left to
+// ConnectInputs.
+bool AnyInputAlreadySpent(const CTransaction& tx, const MapPrevTx& inputs)
+{
+    BOOST_FOREACH(const CTxIn& txin, tx.vin)
+    {
+        MapPrevTx::const_iterator mi = inputs.find(txin.prevout.hash);
+        if (mi == inputs.end())
+            continue;
+        const CTxIndex& txindex = mi->second.first;
+        if (txin.prevout.n < txindex.vSpent.size() && !txindex.vSpent[txin.prevout.n].IsNull())
+            return true;
+    }
+    return false;
+}
+
 bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
                         bool* pfMissingInputs)
 {
@@ -627,6 +792,14 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
     {
         if (fDebug || HasWalletInput(tx))
             error("CTxMemPool::accept() : nonstandard transaction type");
+        return false;
+    }
+
+    // Larger than a staker's default block: it would only wait in the pool.
+    if (::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION) > MAX_STANDARD_TX_SIZE)
+    {
+        if (fDebug || HasWalletInput(tx))
+            error("CTxMemPool::accept() : transaction larger than %u bytes", MAX_STANDARD_TX_SIZE);
         return false;
     }
 
@@ -679,6 +852,14 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx,
                 return error("CTxMemPool::accept() : FetchInputs found invalid tx %s", hash.ToString().substr(0,10).c_str());
             if (pfMissingInputs)
                 *pfMissingInputs = true;
+            return false;
+        }
+
+        // A spent input refuses it before any signature is checked.
+        if (AnyInputAlreadySpent(tx, mapInputs))
+        {
+            if (fDebug || HasWalletInput(tx))
+                error("CTxMemPool::accept() : %s spends a spent output", hash.ToString().substr(0,10).c_str());
             return false;
         }
 
@@ -826,6 +1007,33 @@ bool CTxMemPool::removeConflicts(const CTransaction &tx)
         }
     }
     return true;
+}
+
+// The transactions of a newly connected block leave the pool, and so do the
+// pooled transactions that spend the same outputs, with what spends them.
+void CTxMemPool::removeForBlock(const std::vector<CTransaction>& vtx)
+{
+    BOOST_FOREACH(const CTransaction& tx, vtx)
+    {
+        remove(tx);
+        removeConflicts(tx);
+    }
+}
+
+// Unless tx is in the pool or in the chain, removes the pooled transactions
+// that spend its outputs, with what spends them.
+void CTxMemPool::removeSpendersOf(CTxDB& txdb, const CTransaction& tx)
+{
+    LOCK(cs);
+    const uint256 hashTx = tx.GetHash();
+    if (mapTx.count(hashTx) || txdb.ContainsTx(hashTx))
+        return;
+    for (unsigned int i = 0; i < tx.vout.size(); i++)
+    {
+        std::map<COutPoint, CInPoint>::iterator it = mapNextTx.find(COutPoint(hashTx, i));
+        if (it != mapNextTx.end())
+            remove(*it->second.ptx, true);
+    }
 }
 
 void CTxMemPool::clear()
@@ -2177,9 +2385,12 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
         if (pindex->pprev)
             pindex->pprev->pnext = pindex;
 
-    // Resurrect memory transactions that were in the disconnected branch
+    // Resurrect memory transactions that were in the disconnected branch.
+    // If one is neither in the pool afterward nor in the connected branch,
+    // the pooled transactions that spend its outputs are removed.
     BOOST_FOREACH(CTransaction& tx, vResurrect)
-        tx.AcceptToMemoryPool(txdb);
+        if (!tx.AcceptToMemoryPool(txdb))
+            mempool.removeSpendersOf(txdb, tx);
 
     // Delete redundant memory transactions that are in the connected branch
     BOOST_FOREACH(CTransaction& tx, vDelete) {
@@ -2212,8 +2423,7 @@ bool CBlock::SetBestChainInner(CTxDB& txdb, CBlockIndex *pindexNew)
     pindexNew->pprev->pnext = pindexNew;
 
     // Delete redundant memory transactions
-    BOOST_FOREACH(CTransaction& tx, vtx)
-        mempool.remove(tx);
+    mempool.removeForBlock(vtx);
 
     return true;
 }
@@ -3369,6 +3579,35 @@ string GetWarnings(string strFor)
 //
 
 
+// Transactions refused since the best block last changed, other than for
+// missing inputs: such a transaction is not checked again until the best
+// block changes. Bitcoin Core keeps the same filter.
+static mruset<uint256> setRecentRejects(50000);
+static uint256 hashRecentRejectsChainTip;
+
+static void ForgetRecentRejectsOnNewBestBlock()
+{
+    if (hashRecentRejectsChainTip != hashBestChain)
+    {
+        setRecentRejects.clear();
+        hashRecentRejectsChainTip = hashBestChain;
+    }
+}
+
+bool IsRecentlyRejectedTx(const uint256& hash)
+{
+    AssertLockHeld(cs_main);
+    ForgetRecentRejectsOnNewBestBlock();
+    return setRecentRejects.count(hash) > 0;
+}
+
+void AddRecentlyRejectedTx(const uint256& hash)
+{
+    AssertLockHeld(cs_main);
+    ForgetRecentRejectsOnNewBestBlock();
+    setRecentRejects.insert(hash);
+}
+
 bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
 {
     switch (inv.type)
@@ -3379,6 +3618,7 @@ bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
         txInMap = mempool.exists(inv.hash);
         return txInMap ||
                mapOrphanTransactions.count(inv.hash) ||
+               IsRecentlyRejectedTx(inv.hash) ||
                txdb.ContainsTx(inv.hash);
         }
 
@@ -3875,6 +4115,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
     else if (strCommand == "tx")
     {
+        ExpireOrphanTx();
         vector<uint256> vWorkQueue;
         vector<uint256> vEraseQueue;
         CTxDB txdb("r");
@@ -3886,7 +4127,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         pfrom->setAskFor.erase(inv.hash);
 
         bool fMissingInputs = false;
-        if (tx.AcceptToMemoryPool(txdb, &fMissingInputs))
+        if (IsRecentlyRejectedTx(inv.hash))
+        {
+            // Refused since the best block last changed: not checked again.
+        }
+        else if (tx.AcceptToMemoryPool(txdb, &fMissingInputs))
         {
             RelayTransaction(tx, inv.hash);
             mapAlreadyAskedFor.erase(inv);
@@ -3918,10 +4163,15 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                     }
                     else if (!fMissingInputs2)
                     {
-                        // invalid orphan
+                        // Invalid, or already taken by the pool through another
+                        // input on this walk: only the first is a refusal.
                         vEraseQueue.push_back(orphanTxHash);
-                        if (fDebug)
-                            printf("   removed invalid orphan tx %s\n", orphanTxHash.ToString().substr(0,10).c_str());
+                        if (!mempool.exists(orphanTxHash))
+                        {
+                            AddRecentlyRejectedTx(orphanTxHash);
+                            if (fDebug)
+                                printf("   removed invalid orphan tx %s\n", orphanTxHash.ToString().substr(0,10).c_str());
+                        }
                     }
                 }
             }
@@ -3931,19 +4181,17 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         }
         else if (fMissingInputs)
         {
-            AddOrphanTx(tx);
-
-            // DoS prevention: do not allow mapOrphanTransactions to grow unbounded
-            unsigned int nEvicted = LimitOrphanTxSize(MAX_ORPHAN_TRANSACTIONS);
-            if (nEvicted > 0 && fDebug)
-                printf("mapOrphan overflow, removed %u tx\n", nEvicted);
+            AddOrphanTx(tx, pfrom->addr.GetGroup());
         }
+        else
+            AddRecentlyRejectedTx(inv.hash);
         if (tx.nDoS) pfrom->Misbehaving(tx.nDoS);
     }
 
 
     else if (strCommand == "block")
     {
+        ExpireOrphanTx();
         CBlock block;
         vRecv >> block;
         uint256 hashBlock = block.GetHash(true);

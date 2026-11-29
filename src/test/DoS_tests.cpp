@@ -16,7 +16,6 @@
 #include <stdint.h>
 
 // Tests this internal-to-main.cpp method:
-extern bool AddOrphanTx(const CTransaction& tx);
 extern unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans);
 extern std::map<uint256, CTransaction> mapOrphanTransactions;
 extern std::map<uint256, std::set<uint256> > mapOrphanTransactionsByPrev;
@@ -165,6 +164,20 @@ BOOST_AUTO_TEST_CASE(DoS_ban_list_bounded_reban)
     BOOST_CHECK(CNode::IsBanned(addrLast));
 }
 
+// Invalid whatever the receiver knows, so its sender is scored.
+BOOST_AUTO_TEST_CASE(DoS_checktransaction_refusal_scored)
+{
+    CTransaction tx;
+    tx.vin.resize(2);
+    tx.vin[0].prevout = COutPoint(GetRandHash(), 0);
+    tx.vin[1].prevout = tx.vin[0].prevout;
+    tx.vout.resize(1);
+    tx.vout[0].nValue = CENT;
+    tx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    BOOST_CHECK(!tx.CheckTransaction());
+    BOOST_CHECK_EQUAL(tx.nDoS, 100);
+}
+
 static bool CheckNBits(unsigned int nbits1, int64_t time1, unsigned int nbits2, int64_t time2)\
 {
     if (time1 > time2)
@@ -226,6 +239,7 @@ CTransaction RandomOrphan()
 
 BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
 {
+    LOCK(cs_main);
     CKey key;
     key.MakeNewKey(true);
     CBasicKeyStore keystore;
@@ -243,7 +257,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         tx.vout[0].nValue = 1*CENT;
         tx.vout[0].scriptPubKey.SetDestination(key.GetPubKey().GetID());
 
-        AddOrphanTx(tx);
+        AddOrphanTx(tx, std::vector<unsigned char>());
     }
 
     // ... and 50 that depend on other orphans:
@@ -260,7 +274,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         tx.vout[0].scriptPubKey.SetDestination(key.GetPubKey().GetID());
         SignSignature(keystore, txPrev, tx, 0);
 
-        AddOrphanTx(tx);
+        AddOrphanTx(tx, std::vector<unsigned char>());
     }
 
     // This really-big orphan should be ignored:
@@ -284,7 +298,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         for (unsigned int j = 1; j < tx.vin.size(); j++)
             tx.vin[j].scriptSig = tx.vin[0].scriptSig;
 
-        BOOST_CHECK(!AddOrphanTx(tx));
+        BOOST_CHECK(!AddOrphanTx(tx, std::vector<unsigned char>()));
     }
 
     // Test LimitOrphanTxSize() function:
@@ -299,6 +313,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
 
 BOOST_AUTO_TEST_CASE(DoS_checkSig)
 {
+    LOCK(cs_main);
     // Test signature caching code (see key.cpp Verify() methods)
 
     CKey key;
@@ -320,7 +335,7 @@ BOOST_AUTO_TEST_CASE(DoS_checkSig)
         tx.vout[0].nValue = 1*CENT;
         tx.vout[0].scriptPubKey.SetDestination(key.GetPubKey().GetID());
 
-        AddOrphanTx(tx);
+        AddOrphanTx(tx, std::vector<unsigned char>());
     }
 
     // Create a transaction that depends on orphans:
