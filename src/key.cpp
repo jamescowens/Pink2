@@ -7,6 +7,7 @@
 #include <openssl/ecdsa.h>
 #include <openssl/obj_mac.h>
 
+#include "ecdsasig.h"
 #include "key.h"
 
 // OpenSLL 1.1.0 changed EVP data structures to be opaque. In order to preserve
@@ -495,19 +496,30 @@ bool CKey::SetCompactSignature(uint256 hash, const std::vector<unsigned char>& v
 
 bool CKey::Verify(uint256 hash, const std::vector<unsigned char>& vchSig)
 {
-    // New versions of OpenSSL will reject non-canonical DER signatures. de/re-serialize first.
-    unsigned char *norm_der = NULL;
-    ECDSA_SIG *norm_sig = ECDSA_SIG_new();
-    const unsigned char* sigptr = &vchSig[0];
-    d2i_ECDSA_SIG(&norm_sig, &sigptr, vchSig.size());
-    int derlen = i2d_ECDSA_SIG(norm_sig, &norm_der);
-    ECDSA_SIG_free(norm_sig);
-    if (derlen <= 0)
+    // Decode the signature as OpenSSL 1.1.1 does (ecdsasig.cpp), whatever
+    // OpenSSL is linked. Then verify r and s with the linked OpenSSL's
+    // ECDSA_do_verify.
+    std::vector<unsigned char> vchR, vchS;
+    if (vchSig.empty() || !DecodeECDSASig(&vchSig[0], vchSig.size(), vchR, vchS))
         return false;
 
+    // BN_bin2bn takes an int length. A field longer than INT_MAX would need more
+    // than 2 GiB of signature, and a message is at most 32 MB; OpenSSL 1.1.1
+    // narrows the same way inside asn1_ex_c2i.
+    ECDSA_SIG* sig = ECDSA_SIG_new();
+    BIGNUM* r = BN_bin2bn(vchR.empty() ? NULL : &vchR[0], (int)vchR.size(), NULL);
+    BIGNUM* s = BN_bin2bn(vchS.empty() ? NULL : &vchS[0], (int)vchS.size(), NULL);
+    if (!sig || !r || !s || !ECDSA_SIG_set0(sig, r, s))
+    {
+        ECDSA_SIG_free(sig);
+        BN_free(r);
+        BN_free(s);
+        return false;
+    }
+
     // -1 = error, 0 = bad sig, 1 = good
-    bool ret = ECDSA_verify(0, (unsigned char*)&hash, sizeof(hash), norm_der, derlen, pkey) == 1;
-    OPENSSL_free(norm_der);
+    bool ret = ECDSA_do_verify((unsigned char*)&hash, sizeof(hash), sig, pkey) == 1;
+    ECDSA_SIG_free(sig);
     return ret;
 }
 

@@ -77,6 +77,7 @@ OBJS= \
     obj/addrman.o \
     obj/crypter.o \
     obj/key.o \
+    obj/ecdsasig.o \
     obj/db.o \
     obj/init.o \
     obj/keystore.o \

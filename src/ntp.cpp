@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <iostream>
+#include <map>
 #include <vector>
 
 #include <unistd.h>
@@ -8,8 +10,11 @@
 #include <chrono>
 #include <thread>
 
+#include "compat.h"
+#include "netbase.h"
 #include "util.h"
 #include "ntp.h"
+#include "ui_interface.h"
 
 
 // #include "ntp.h"
@@ -45,22 +50,67 @@
   48 bits total, hence bTimeReq[48]
 */
 
+
 using namespace std;
-static uint64_t nNTPUnix = 2208988800ull;
+static const uint64_t nNTPUnix = 2208988800ull;
 
-bool GetNTPTime(const char *addrConnect, uint64_t& timeRet)
+static int64_t SteadyMicros()
 {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
-    uint64_t startMicros = 0;
-    uint64_t endMicros = 0;
-    uint64_t diffMicros = 0;
+static int64_t SystemMicros()
+{
+    return boost::chrono::duration_cast<boost::chrono::microseconds>(boost::chrono::system_clock::now().time_since_epoch()).count();
+}
 
+bool NTPClockStepped(int64_t nSystemElapsedMicros, int64_t nSteadyElapsedMicros)
+{
+    int64_t nDiff = nSystemElapsedMicros - nSteadyElapsedMicros;
+    return nDiff > 1000000 || nDiff < -1000000;
+}
+
+bool ParseNTPReply(const unsigned char* pReply, int nLen, int64_t& nServerMicros)
+{
+    if (nLen < 48)
+        return false;
+
+    // A server that is not synchronized (leap indicator 3) or sends a
+    // kiss-o'-death (stratum 0) has no time to give.
+    if ((pReply[0] >> 6) == 3 || pReply[1] == 0)
+        return false;
+
+    // Grab the transmit time in seconds at [40] (Note: NTP is from Jan 1, 1900)
+    // and its fraction of a second at [44] (Note: Fraction is N/2^32).
+    uint32_t tSeconds = 0;
+    uint32_t tFraction = 0;
+    memcpy(&tSeconds, &pReply[40], 4);
+    memcpy(&tFraction, &pReply[44], 4);
+    tSeconds = ntohl(tSeconds);
+    tFraction = ntohl(tFraction);
+
+    // Make sure we actually got the time. NTP servers that respond but aren't able
+    // to give us an accurate time as requested instead send us the uint32 max.
+    if (std::numeric_limits<uint32_t>::max() - tSeconds <= 10)
+        return false;
+
+    // Subtract the UNIX Epoch from NTP Time (Jan 1, 1970 - Jan 1, 1900)
+    int64_t nEpoch = (int64_t)tSeconds - (int64_t)nNTPUnix;
+    if (nEpoch < 0)
+        nEpoch += ((int64_t)1 << 32); // NTP Rolled over int32 limit. Happens in Y2036.
+
+    nServerMicros = nEpoch * 1000000 + (int64_t)(((uint64_t)tFraction * 1000000) >> 32);
+    return true;
+}
+
+// Asks one server for the time. On success, nServerAtRef is the server's time,
+// in microseconds since 1970, as of the local steady-clock time nSteadyRef,
+// and strServer is the address that answered.
+static bool GetNTPTime(const char *addrConnect, int64_t nSteadyRef, int64_t& nServerAtRef, string& strServer)
+{
     // We're doing a lot of this by hand instead of using our classes in netbase.cpp
     // because that hasn't been set up for UDP requests. This can be moved into netbase
     // should we ever need UDP support for any other reason, but for now this is fine.
-
-    // Standard UDP socket.
-    int socketNTP = -1;
 
     // Use getaddrinfo() with support code from netbase.cpp.
     // getaddrinfo() is required to be thread safe (RFC3493).
@@ -71,16 +121,17 @@ bool GetNTPTime(const char *addrConnect, uint64_t& timeRet)
     aiHint.ai_socktype = SOCK_DGRAM;
     aiHint.ai_family = AF_INET;
 
-    struct addrinfo *aiRes = NULL;
-    int nErr = getaddrinfo(addrConnect, "123", &aiHint, &aiRes);
-    if (nErr)
+    struct addrinfo *aiList = NULL;
+    if (getaddrinfo(addrConnect, "123", &aiHint, &aiList))
         return false;
 
-    // Connect to NTP
+    // Standard UDP socket.
+    SOCKET socketNTP = INVALID_SOCKET;
+    struct addrinfo *aiRes = aiList;
     for (; aiRes != NULL; aiRes = aiRes->ai_next)
     {
         socketNTP = socket(aiRes->ai_family , aiRes->ai_socktype, aiRes->ai_protocol);
-        if (socketNTP < 0)
+        if (socketNTP == INVALID_SOCKET)
             continue;
 
         // Set our timeout to 2 seconds.
@@ -94,9 +145,9 @@ bool GetNTPTime(const char *addrConnect, uint64_t& timeRet)
         setsockopt(socketNTP, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
 #endif
 
-        if (connect(socketNTP, (struct sockaddr*) aiRes->ai_addr, aiRes->ai_addrlen) < 0)
+        if (connect(socketNTP, (struct sockaddr*) aiRes->ai_addr, aiRes->ai_addrlen) == SOCKET_ERROR)
         {
-            close(socketNTP);
+            closesocket(socketNTP);
             continue;
         }
 
@@ -105,17 +156,15 @@ bool GetNTPTime(const char *addrConnect, uint64_t& timeRet)
 
     if (aiRes == NULL)
     {
-        if (socketNTP >= 0)
-            close(socketNTP);
-
+        freeaddrinfo(aiList);
         return false;
     }
+    strServer = CNetAddr(((struct sockaddr_in*)aiRes->ai_addr)->sin_addr).ToStringIP();
+    freeaddrinfo(aiList);
 
     // Our buffer for our request from NTP. See note above for its structure.
     // Note: we're not bothering with the struct. We're just grabbing what we need.
-    char bTimeReq[48];
-
-    // Clear it.
+    unsigned char bTimeReq[48];
     memset(&bTimeReq, 0, 48);
 
     // Set the first byte so NTP knows what to send us.
@@ -124,69 +173,38 @@ bool GetNTPTime(const char *addrConnect, uint64_t& timeRet)
     // Mode 3
     bTimeReq[0] = 0x1b;
 
-    // Time we send our request
-    startMicros = boost::chrono::duration_cast<boost::chrono::microseconds>(boost::chrono::system_clock::now().time_since_epoch()).count();
+    // The round trip is timed on the steady clock, which the system clock
+    // being set does not move.
+    int64_t nSendSteady = SteadyMicros();
     int n = send(socketNTP, (char*)&bTimeReq, 48, 0);
-
-    if (n < 0) {
-        close(socketNTP);
+    if (n == SOCKET_ERROR)
+    {
+        closesocket(socketNTP);
         return false;
     }
 
     n = recv(socketNTP, (char*)&bTimeReq, 48, 0);
-    // Time we got it
-    endMicros = boost::chrono::duration_cast<boost::chrono::microseconds>(boost::chrono::system_clock::now().time_since_epoch()).count();
+    int64_t nRecvSteady = SteadyMicros();
+    closesocket(socketNTP);
 
-    freeaddrinfo(aiRes);
-    close(socketNTP);
-
-    if (n < 0)
+    int64_t nServerMicros = 0;
+    if (!ParseNTPReply(bTimeReq, n, nServerMicros))
         return false;
 
-    uint32_t tSeconds = 0;
-    uint32_t tMicros = 0;
-
-    // Grab the time in seconds &[40] (Note: NTP is from Jan 1, 1900)
-    // Grab the fraction of second &[48] (Note: Fraction is N/UINT32(MAX))
-
-    memcpy(&tSeconds, &bTimeReq[40], 4);
-    memcpy(&tMicros, &bTimeReq[44], 4);
-
-    // Convert back to LittleEndian (everything Pink runs on atm uses LE)
-    tSeconds = ntohl(tSeconds);
-    tMicros = ntohl(tMicros);
-
-    // Subtract the UNIX Epoch from NTP Time (Jan 1, 1970 - Jan 1, 1900)
-    int64_t nEpoch = tSeconds - nNTPUnix;
-
-    if (nEpoch < 0)
-        nEpoch += std::numeric_limits<uint32_t>::max(); // NTP Rolled over int32 limit. Happens in Y2036.
-
-    // There is no reason this should *still* be < 0;
-    if (nEpoch < 0)
-        return false;
-
-    // Get our NTP time down to the microsecond.
-    // We have to convert NTP fractional time to Micros.
-    uint64_t ntpMicros = 0;
-    uint64_t nMax = (uint64_t)std::numeric_limits<uint32_t>::max();
-    ntpMicros = (nEpoch * 1000000UL);
-    ntpMicros += (tMicros * 1000000UL / nMax); // ((double)tMicros / std::numeric_limits<uint32_t>::max()) * 1000000;
-
-    // Split the difference between when we requested the time
-    // and when we got it to account for the network round trip.
-    diffMicros = (endMicros - startMicros) / 2;
-
-    // Add the difference to our time so we can better estimate
-    // the time when we actually received it from NTP.
-    timeRet = (ntpMicros + diffMicros);
-
+    // The server's time when its reply arrived: it sent the reply about half
+    // a round trip earlier.
+    int64_t nServerAtRecv = nServerMicros + (nRecvSteady - nSendSteady) / 2;
+    nServerAtRef = nServerAtRecv - (nRecvSteady - nSteadyRef);
     return true;
-
 }
 
-static uint64_t ntpTime[4];
-void *threadGetNTPTime(int nServer, const string strPool, uint64_t startMicros)
+// One query per pool server number, run in parallel. Read after the
+// threads are joined.
+static int64_t ntpOffsetMicros[4];
+static bool ntpGood[4];
+static string ntpServer[4];
+
+void *threadGetNTPTime(int nServer, const string strPool, int64_t nSteadyRef, int64_t nSystemRef)
 {
     std::string strAddress = strPool;
     if (nServer > 3)
@@ -201,199 +219,170 @@ void *threadGetNTPTime(int nServer, const string strPool, uint64_t startMicros)
     // Prepend pool server number.
     strAddress = to_string(nServer) + "." + strAddress;
 
-    uint64_t myTime = 0;
-    if (GetNTPTime(strAddress.c_str(), myTime))
+    int64_t nServerAtRef = 0;
+    string strServer;
+    if (GetNTPTime(strAddress.c_str(), nSteadyRef, nServerAtRef, strServer))
     {
-        uint64_t nowMicros = boost::chrono::duration_cast<boost::chrono::microseconds>(boost::chrono::system_clock::now().time_since_epoch()).count();
-
-        // Subtract how long it took our thread to get the time.
-        myTime -= (nowMicros - startMicros);
+        ntpOffsetMicros[nServer] = nServerAtRef - nSystemRef;
+        ntpServer[nServer] = strServer;
+        ntpGood[nServer] = true;
     }
-
-    ntpTime[nServer] = myTime;
 
     return nullptr;
 }
 
 bool SetNTPOffset(const string &strPool)
 {
-    int nWait = 0;
-    static int tCount = 0;
+    // Server time minus our time, in microseconds, the latest from each
+    // server that answered.
+    map<string, int64_t> mapServerOffset;
 
-    uint64_t nowMicros = 0;
-    uint64_t avMicros;
-    int64_t nTimeOffset = 0;
-
-    vector<uint64_t> ntpMicros;
-
-    while (tCount < 4)
+    // Up to four rounds of four queries, until four servers have answered.
+    for (int nRound = 1; nRound <= 4 && mapServerOffset.size() < 4; nRound++)
     {
         if (fShutdown)
             return false;
 
-        // Start with a fresh vector to hold our NTP Times
-        ntpMicros.clear();
-        avMicros = 0;
-
-        // We didn't get what we needed last time, so we're going to wait longer this time.
-        nWait++;
-
-        // If we don't have 4 good times after 4 iterations and waiting
-        // 2 seconds for a response on our last try then we give up.
-        if (nWait == 5)
-            return false;
-
         for (int i = 0; i < 4; i++)
-            ntpTime[i] = 0;
+            ntpGood[i] = false;
 
-        // Let our threads know when we're starting from so they can give
-        // us times that are consistent with what we need.
-        nowMicros = boost::chrono::duration_cast<boost::chrono::microseconds>(boost::chrono::system_clock::now().time_since_epoch()).count();
+        int64_t nSteadyStart = SteadyMicros();
+        int64_t nSystemStart = SystemMicros();
 
         // Any regional ntp pool can be used. But we prepend the number for NTP's randomized selection.
         // By default we use pool.ntp.org - which generally selects pools that are appropriate for your ip.
         // https://www.ntppool.org/en/use.html
         // https://www.pool.ntp.org/zone/@
-        boost::thread nGet1(threadGetNTPTime, 0, strPool, nowMicros);
-        boost::thread nGet2(threadGetNTPTime, 1, strPool, nowMicros);
-        boost::thread nGet3(threadGetNTPTime, 2, strPool, nowMicros);
-        boost::thread nGet4(threadGetNTPTime, 3, strPool, nowMicros);
+        boost::thread nGet1(threadGetNTPTime, 0, strPool, nSteadyStart, nSystemStart);
+        boost::thread nGet2(threadGetNTPTime, 1, strPool, nSteadyStart, nSystemStart);
+        boost::thread nGet3(threadGetNTPTime, 2, strPool, nSteadyStart, nSystemStart);
+        boost::thread nGet4(threadGetNTPTime, 3, strPool, nSteadyStart, nSystemStart);
 
-        // Ideally we want times from NTP servers that can respond to us in < 500ms.
-        // We'll wait longer if we don't get what we need.
-        if (!ShutdownSleep(500 * nWait))
-        {
-            // Stopping: join this round's queries (each ends within its 2 s receive
-            // timeout) and leave the offset as it is.
-            nGet1.join();
-            nGet2.join();
-            nGet3.join();
-            nGet4.join();
-            return false;
-        }
-
-        // Get this now so we know exactly when we woke up again.
-        // Helps us get an accurate offset.
-        nowMicros = boost::chrono::duration_cast<boost::chrono::microseconds>(boost::chrono::system_clock::now().time_since_epoch()).count();
-
-        for (int i = 0; i < 4; i++)
-        {
-            // Make sure we actually got the time. NTP servers that respond but aren't able
-            // to give us an accurate time as requested instead send us the uint32 max.
-            // We tolerate 10 seconds here to accomodate our internal adjustments.
-            if (ntpTime[i] > 0 && abs((int64_t)(ntpTime[i] / 1000000) + (int64_t)nNTPUnix - (int64_t)std::numeric_limits<uint32_t>::max()) > 10)
-            {
-                // Account for our wait time.
-                ntpTime[i] += (500000 * nWait);
-                ntpMicros.push_back(ntpTime[i]);
-            }
-        }
-
-        // Add it up.
-        for (vector<uint64_t>::iterator it = ntpMicros.begin(); it != ntpMicros.end(); it++)
-             avMicros += *it;
-
-        // Average of what we got.
-        if (ntpMicros.size() > 0)
-            avMicros /= ntpMicros.size();
-
-        // Set our offset based on the difference and maintain an average.
-        nTimeOffset += (avMicros - nowMicros);
-        if (nWait > 1)
-            nTimeOffset /= 2;
-
-        // Add these to our successful NTP Request count.
-        tCount += ntpMicros.size();
-
-        // Clear up our threads
+        // Each query ends within its 2 s receive timeout.
         nGet1.join();
         nGet2.join();
         nGet3.join();
         nGet4.join();
+
+        // If the system clock was set during the round, its replies do not
+        // compare with our clock: ask again.
+        if (NTPClockStepped(SystemMicros() - nSystemStart, SteadyMicros() - nSteadyStart))
+            continue;
+
+        for (int i = 0; i < 4; i++)
+            if (ntpGood[i])
+                mapServerOffset[ntpServer[i]] = ntpOffsetMicros[i];
     }
 
-    tCount = 0;
+    if (mapServerOffset.size() < NTP_MIN_SERVERS)
+    {
+        printf("NTP: %u servers answered, %u needed: offset not set\n", (unsigned int)mapServerOffset.size(), NTP_MIN_SERVERS);
+        return false;
+    }
 
-    // nTimeOffset precision is in seconds, so convert from Micros.
-    nTimeOffset /= 1000000;
+    vector<int64_t> vOffsetMicros;
+    for (map<string, int64_t>::const_iterator it = mapServerOffset.begin(); it != mapServerOffset.end(); ++it)
+        vOffsetMicros.push_back(it->second);
+
+    int64_t nTimeOffset = 0;
+    if (!NTPOffsetFromSamples(vOffsetMicros, nTimeOffset))
+        return false;
 
     SetTimeOffset(nTimeOffset);
+    std::sort(vOffsetMicros.begin(), vOffsetMicros.end());
+    printf("NTP: offset %+" PRId64 " s from %u servers (samples %+.3f to %+.3f ms)\n", nTimeOffset,
+           (unsigned int)vOffsetMicros.size(), vOffsetMicros.front() / 1000.0, vOffsetMicros.back() / 1000.0);
+
+    // Beyond NTP_WARN_OFFSET the user is also told that the computer's clock
+    // is off.
+    string strClockWarning = _("Warning: Please check that your computer's date and time are correct! "
+                               "If your clock is wrong Pinkcoin will not work properly.");
+    if (nTimeOffset > NTP_WARN_OFFSET || nTimeOffset < -NTP_WARN_OFFSET)
+    {
+        strMiscWarning = strClockWarning;
+        printf("*** %s (NTP time differs from the system clock by %+" PRId64 " s)\n", strClockWarning.c_str(), nTimeOffset);
+    }
+    else if (strMiscWarning == strClockWarning)
+        strMiscWarning = "";
 
     return true;
-
 }
 
 void *threadNTPUpdate(const string &strNTPool)
 {
-
-    static int nRefreshTime = 0;
-    static int nFailCount = 0;
-
     // If SetNTPOffset fails, we fall back on local/peer time, depending on
     // user settings. What we're using is visible from the rpc command 'getinfo'
     fNTPSuccess = SetNTPOffset(strNTPool);
+    int64_t nLastSuccess = SteadyMicros();
+
+    CNTPRefreshSchedule schedule;
 
     // We use steady_clock here so we can be completely agnostic about the system
-    // time while we sleep. Protects user against a local clock manipulation attack
-    // and allows us to adjust our offset internally if the system time does change.
-    std::this_thread::sleep_for(std::chrono::steady_clock::duration(1000000000));
-
-    // Time Tracker tTrack helps us monitor for system clock changes each second.
-    uint64_t tTrack = GetAdjustedTime();
+    // time while we sleep.
+    int64_t nSystemPrev = SystemMicros();
+    int64_t nSteadyPrev = SteadyMicros();
 
     while (!fShutdown)
     {
-        std::this_thread::sleep_for(std::chrono::steady_clock::duration(1000000000));
+        std::this_thread::sleep_for(std::chrono::seconds(1));
 
-        nRefreshTime++;
+        // If the system clock moved differently from the steady clock, ask NTP
+        // again soon, and leave the offset as it is until then.
+        int64_t nSystemNow = SystemMicros();
+        int64_t nSteadyNow = SteadyMicros();
+        schedule.Tick(NTPClockStepped(nSystemNow - nSystemPrev, nSteadyNow - nSteadyPrev));
+        nSystemPrev = nSystemNow;
+        nSteadyPrev = nSteadyNow;
 
-        uint64_t tNow = GetAdjustedTime();
-
-        // Our clock changed in the last second.
-        if (abs((int64_t)tNow - ((int64_t)tTrack + 1)) > 1)
+        if (schedule.Due())
         {
-            // We'll do this internally so we don't have to bug NTP
-            int64_t nOffset = GetTimeOffset();
-            nOffset += ((int64_t)tTrack + 1) - (int64_t)tNow;
-            SetTimeOffset(nOffset);
-
-            // Update tNow directly instead of from GetTimeOffset
-            // in case the system time changes since we set it.
-            tNow += ((int64_t)tTrack + 1) - (int64_t)tNow;
-
-            // Update our refresh time sooner from NTP though, just in case
-            nRefreshTime = (nRefreshTime < 3600) ? nRefreshTime + 400 : 3600;
-        }
-
-        // Update our Time Tracker.
-        tTrack = tNow;
-
-
-        // Update against NTP every hour.
-        if (nRefreshTime == 3600)
-        {
-            nRefreshTime = 0;
-
+            bool fSuccess = SetNTPOffset(strNTPool);
+            if (fSuccess)
+            {
+                fNTPSuccess = true;
+                nLastSuccess = SteadyMicros();
+            }
             // Only set fNTPSuccess to false after 24 hours of
             // not having a successful update from NTP.
-            if (!SetNTPOffset(strNTPool))
-            {
-                nFailCount++;
-            } else {
-                fNTPSuccess = true;
-                nFailCount = 0;
-            }
-
-            if (nFailCount > 23)
+            else if (SteadyMicros() - nLastSuccess > (int64_t)24 * 60 * 60 * 1000000)
                 fNTPSuccess = false;
+            schedule.Done(fSuccess);
 
-            // Start our next loop with a fresh tTrack;
-            tTrack = GetAdjustedTime();
-
+            nSystemPrev = SystemMicros();
+            nSteadyPrev = SteadyMicros();
         }
-
     }
 
     return nullptr;
 }
 
+bool NTPOffsetFromSamples(std::vector<int64_t> vOffsetMicros, int64_t& nOffsetRet)
+{
+    if (vOffsetMicros.empty())
+        return false;
+    std::sort(vOffsetMicros.begin(), vOffsetMicros.end());
+    size_t n = vOffsetMicros.size();
+    int64_t nMedianMicros = vOffsetMicros[n / 2];
+    if (n % 2 == 0)
+        nMedianMicros = vOffsetMicros[n / 2 - 1] + (vOffsetMicros[n / 2] - vOffsetMicros[n / 2 - 1]) / 2;
+    nOffsetRet = nMedianMicros / 1000000;
+    return true;
+}
+
+void CNTPRefreshSchedule::Tick(bool fClockStepped)
+{
+    nSinceRefresh++;
+    if (fClockStepped)
+    {
+        // At once, but not within NTP_MIN_REFRESH_GAP of the last refresh.
+        nDueAt = std::min(nDueAt, std::max(nSinceRefresh, NTP_MIN_REFRESH_GAP));
+        fRetryAfterStep = true;
+    }
+}
+
+void CNTPRefreshSchedule::Done(bool fSuccess)
+{
+    nSinceRefresh = 0;
+    nDueAt = (!fSuccess && fRetryAfterStep) ? NTP_MIN_REFRESH_GAP : NTP_REFRESH_INTERVAL;
+    fRetryAfterStep = false;
+}

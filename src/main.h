@@ -26,8 +26,23 @@ class CNode;
 static const unsigned int MAX_BLOCK_SIZE = 1000000;
 static const unsigned int MAX_BLOCK_SIZE_GEN = MAX_BLOCK_SIZE/2;
 static const unsigned int MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE/50;
-static const unsigned int MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE/100;
+/** Transactions whose inputs are unknown held at most (each at most 5,000 bytes). */
+static const unsigned int MAX_ORPHAN_TRANSACTIONS = 1000;
+/** Seconds a transaction whose inputs are unknown is held. */
+static const int64_t ORPHAN_TX_EXPIRE_TIME = 20 * 60;
+/** Seconds between sweeps for held transactions past that time. */
+static const int64_t ORPHAN_TX_EXPIRE_INTERVAL = 5 * 60;
+/** Largest transaction the memory pool takes: a staker's default block size. */
+static const unsigned int MAX_STANDARD_TX_SIZE = MAX_BLOCK_SIZE_GEN/2;
+/** Blocks from peers held while their parent is unknown: at most this many,
+ *  and at most this many bytes in all. A node far behind also holds the new
+ *  blocks relayed to it while it catches up; past the limit those are
+ *  fetched again in order. */
+static const unsigned int MAX_ORPHAN_BLOCKS = 1000;
+static const unsigned int MAX_ORPHAN_BLOCKS_SIZE = 50 * 1000 * 1000;
 static const unsigned int MAX_INV_SZ = 50000;
+/** Maximum length of the subversion string kept for a peer */
+static const unsigned int MAX_SUBVERSION_LENGTH = 256;
 static const unsigned int MIN_PEERS = 7; // Require a good connection to the network for staking.
 static const unsigned int nHalvingPoint = 2;
 static const int64_t MIN_TX_FEE = 10000;
@@ -123,8 +138,26 @@ bool IsInitialBlockDownload();
 std::string GetWarnings(std::string strFor);
 bool GetTransaction(const uint256 &hash, CTransaction &tx, uint256 &hashBlock);
 uint256 WantedByOrphan(const CBlock* pblockOrphan);
+void ResetBlockLocatorCache();
+CBlock* AddOrphanBlock(const CBlock& block, const std::vector<unsigned char>& vSource);
+bool AddOrphanTx(const CTransaction& tx, const std::vector<unsigned char>& vSource);
+unsigned int GetOrphanTxCount(const std::vector<unsigned char>& vSource);
+void ClearOrphanTx();
+bool EraseOrphanBlock(const uint256& hash);
+void ConnectOrphanBlocks(const uint256& hashParent, bool (*fnAccept)(CBlock* pblock));
+uint64_t GetOrphanBlocksSize();
+unsigned int GetOrphanBlocksCount();
 const CBlockIndex* GetLastBlockIndex(const CBlockIndex* pindex, bool fProofOfStake);
 const CBlockIndex* GetLastBlockIndex2(const CBlockIndex* pindex, bool fFlashStake);
+/** The indexed block holding the transaction that spends output n of the
+ * transaction txindex describes, found by reading its header from the block
+ * file; NULL when the output is unspent or the block cannot be read or is not
+ * indexed. */
+CBlockIndex* GetSpendingBlock(const CTxIndex& txindex, unsigned int n);
+/** True when pindexSpend is in the main chain at or below the fork point of a
+ * block whose parent is pindexPrev: the newest main-chain block among the
+ * block's ancestors. */
+bool IsSpentInAncestry(const CBlockIndex* pindexPrev, const CBlockIndex* pindexSpend);
 void StakeMiner(CWallet *pwallet);
 void ResendWalletTransactions(bool fForce = false);
 void GetModTrust(CBigNum &bnModTrust, CBigNum &bnTarget, CBlockIndex &pindexBase, const unsigned int nBlockTime, bool isPos, bool isNew);
@@ -422,6 +455,9 @@ enum GetMinFee_mode
 };
 
 typedef std::map<uint256, std::pair<CTxIndex, CTransaction> > MapPrevTx;
+bool AnyInputAlreadySpent(const CTransaction& tx, const MapPrevTx& inputs);
+bool IsRecentlyRejectedTx(const uint256& hash);
+void AddRecentlyRejectedTx(const uint256& hash);
 
 /** The basic transaction that is broadcasted on the network and contained in
  * blocks.  A transaction can contain multiple inputs and outputs.
@@ -1501,22 +1537,9 @@ public:
         return vHave.empty();
     }
 
-    void Set(const CBlockIndex* pindex)
-    {
-        vHave.clear();
-        int nStep = 1;
-        while (pindex)
-        {
-            vHave.push_back(pindex->GetBlockHash());
-
-            // Exponentially larger steps back
-            for (int i = 0; pindex && i < nStep; i++)
-                pindex = pindex->pprev;
-            if (vHave.size() > 10)
-                nStep *= 2;
-        }
-        vHave.push_back((!fTestNet ? hashGenesisBlock : hashGenesisBlockTestNet));
-    }
+    // The hashes of pindex and of its ancestors 1, 2, ... 10 blocks back, then
+    // at exponentially larger steps, then the genesis block (main.cpp).
+    void Set(const CBlockIndex* pindex);
 
     int GetDistanceBack()
     {
@@ -1599,6 +1622,8 @@ public:
     bool addUnchecked(const uint256& hash, CTransaction &tx);
     bool remove(const CTransaction &tx, bool fRecursive = false);
     bool removeConflicts(const CTransaction &tx);
+    void removeForBlock(const std::vector<CTransaction>& vtx);
+    void removeSpendersOf(CTxDB& txdb, const CTransaction& tx);
     void clear();
     void queryHashes(std::vector<uint256>& vtxid);
 
@@ -1612,6 +1637,13 @@ public:
     {
         LOCK(cs);
         return (mapTx.count(hash) != 0);
+    }
+
+    // Whether a pooled transaction spends outpoint.
+    bool isSpent(const COutPoint& outpoint) const
+    {
+        LOCK(cs);
+        return (mapNextTx.count(outpoint) != 0);
     }
 
     bool lookup(uint256 hash, CTransaction& result) const

@@ -18,6 +18,7 @@ set(PINK2_CORE_SOURCES
     netbase.cpp
     addrman.cpp
     crypter.cpp
+    ecdsasig.cpp
     key.cpp
     db.cpp
     keystore.cpp

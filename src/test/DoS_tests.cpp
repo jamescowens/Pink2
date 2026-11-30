@@ -16,7 +16,6 @@
 #include <stdint.h>
 
 // Tests this internal-to-main.cpp method:
-extern bool AddOrphanTx(const CTransaction& tx);
 extern unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans);
 extern std::map<uint256, CTransaction> mapOrphanTransactions;
 extern std::map<uint256, std::set<uint256> > mapOrphanTransactionsByPrev;
@@ -27,6 +26,13 @@ CService ip(uint32_t i)
     s.s_addr = i;
     return CService(CNetAddr(s), GetDefaultPort());
 }
+
+// Clears the ban list and mock time when it goes, even after a failed check.
+struct BanReset
+{
+    BanReset() { CNode::ClearBanned(); }
+    ~BanReset() { CNode::ClearBanned(); SetMockTime(0); }
+};
 
 BOOST_AUTO_TEST_SUITE(DoS_tests)
 
@@ -65,7 +71,7 @@ BOOST_AUTO_TEST_CASE(DoS_banscore)
 
 BOOST_AUTO_TEST_CASE(DoS_bantime)
 {
-    CNode::ClearBanned();
+    BanReset reset;
     int64_t nStartTime = GetTime();
     SetMockTime(nStartTime); // Overrides future calls to GetTime()
 
@@ -81,6 +87,95 @@ BOOST_AUTO_TEST_CASE(DoS_bantime)
     SetMockTime(nStartTime+60*60*24+1);
     BOOST_CHECK(!CNode::IsBanned(addr));
     SetMockTime(0);
+}
+
+// A ban that has ended leaves the list at the next sweep, which runs at most
+// every BANNED_SWEEP_INTERVAL; a later ban of the same address extends it.
+BOOST_AUTO_TEST_CASE(DoS_ban_list_swept)
+{
+    BanReset reset;
+    int64_t nStart = GetTime() + 10 * BANNED_SWEEP_INTERVAL; // past any earlier sweep
+    SetMockTime(nStart);
+    CNetAddr addrA(ip(0xa0b0c101)), addrB(ip(0xa0b0c102));
+
+    CNode::Ban(addrA, GetAdjustedTime() + 100);
+    CNode::Ban(addrA, GetAdjustedTime() + 50); // does not shorten it
+    SetMockTime(nStart + 75);
+    BOOST_CHECK(CNode::IsBanned(addrA));
+
+    SetMockTime(nStart + 100 + BANNED_SWEEP_INTERVAL);
+    CNode::Ban(addrB, GetAdjustedTime() + 100);
+    BOOST_CHECK(!CNode::IsBanned(addrA));
+    BOOST_CHECK(CNode::IsBanned(addrB));
+    BOOST_CHECK_EQUAL(CNode::GetBannedCount(), 1U);
+}
+
+// After the adjusted clock steps back, the sweep does not wait for the old
+// schedule: a ban that has ended since leaves at the next ban.
+BOOST_AUTO_TEST_CASE(DoS_ban_list_swept_after_clock_step_back)
+{
+    BanReset reset;
+    int64_t nStart = GetTime() + 30 * BANNED_SWEEP_INTERVAL;
+    SetMockTime(nStart);
+    CNode::Ban(CNetAddr(ip(0xa0b0c301)), GetAdjustedTime() + 10);   // a sweep; the next is due one interval on
+    SetMockTime(nStart - 1000);
+    CNode::Ban(CNetAddr(ip(0xa0b0c302)), GetAdjustedTime() + 10);
+    SetMockTime(nStart - 1000 + BANNED_SWEEP_INTERVAL);
+    CNode::Ban(CNetAddr(ip(0xa0b0c303)), GetAdjustedTime() + 100);
+    BOOST_CHECK(!CNode::IsBanned(CNetAddr(ip(0xa0b0c302))));
+    BOOST_CHECK_EQUAL(CNode::GetBannedCount(), 2U);
+}
+
+// The list holds at most MAX_BANNED_ADDRESSES; past that the ban that ends
+// soonest gives way.
+BOOST_AUTO_TEST_CASE(DoS_ban_list_bounded)
+{
+    BanReset reset;
+    int64_t nStart = GetTime() + 20 * BANNED_SWEEP_INTERVAL;
+    SetMockTime(nStart);
+    for (unsigned int i = 0; i < MAX_BANNED_ADDRESSES; i++)
+        CNode::Ban(CNetAddr(ip(0x14000001 + (i << 8))), nStart + 1000 + i);
+    BOOST_REQUIRE_EQUAL(CNode::GetBannedCount(), MAX_BANNED_ADDRESSES);
+
+    CNetAddr addrNew(ip(0xa0b0c201));
+    CNode::Ban(addrNew, nStart + 1000 + MAX_BANNED_ADDRESSES);
+    BOOST_CHECK_EQUAL(CNode::GetBannedCount(), MAX_BANNED_ADDRESSES);
+    BOOST_CHECK(CNode::IsBanned(addrNew));
+    BOOST_CHECK(!CNode::IsBanned(CNetAddr(ip(0x14000001))));          // ended soonest
+    BOOST_CHECK(CNode::IsBanned(CNetAddr(ip(0x14000001 + (1 << 8))))); // the next
+}
+
+// At the bound, banning an address already banned only extends its ban: no
+// other ban gives way.
+BOOST_AUTO_TEST_CASE(DoS_ban_list_bounded_reban)
+{
+    BanReset reset;
+    int64_t nStart = GetTime() + 40 * BANNED_SWEEP_INTERVAL;
+    SetMockTime(nStart);
+    for (unsigned int i = 0; i < MAX_BANNED_ADDRESSES; i++)
+        CNode::Ban(CNetAddr(ip(0x14000001 + (i << 8))), nStart + 1000 + i);
+    CNetAddr addrLast(ip(0x14000001 + ((MAX_BANNED_ADDRESSES - 1) << 8)));
+    CNetAddr addrFirst(ip(0x14000001));
+
+    CNode::Ban(addrLast, nStart + 50000);
+    BOOST_CHECK_EQUAL(CNode::GetBannedCount(), MAX_BANNED_ADDRESSES);
+    BOOST_CHECK(CNode::IsBanned(addrFirst));
+    SetMockTime(nStart + 20000);
+    BOOST_CHECK(CNode::IsBanned(addrLast));
+}
+
+// Invalid whatever the receiver knows, so its sender is scored.
+BOOST_AUTO_TEST_CASE(DoS_checktransaction_refusal_scored)
+{
+    CTransaction tx;
+    tx.vin.resize(2);
+    tx.vin[0].prevout = COutPoint(GetRandHash(), 0);
+    tx.vin[1].prevout = tx.vin[0].prevout;
+    tx.vout.resize(1);
+    tx.vout[0].nValue = CENT;
+    tx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    BOOST_CHECK(!tx.CheckTransaction());
+    BOOST_CHECK_EQUAL(tx.nDoS, 100);
 }
 
 static bool CheckNBits(unsigned int nbits1, int64_t time1, unsigned int nbits2, int64_t time2)\
@@ -144,6 +239,7 @@ CTransaction RandomOrphan()
 
 BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
 {
+    LOCK(cs_main);
     CKey key;
     key.MakeNewKey(true);
     CBasicKeyStore keystore;
@@ -161,7 +257,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         tx.vout[0].nValue = 1*CENT;
         tx.vout[0].scriptPubKey.SetDestination(key.GetPubKey().GetID());
 
-        AddOrphanTx(tx);
+        AddOrphanTx(tx, std::vector<unsigned char>());
     }
 
     // ... and 50 that depend on other orphans:
@@ -178,7 +274,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         tx.vout[0].scriptPubKey.SetDestination(key.GetPubKey().GetID());
         SignSignature(keystore, txPrev, tx, 0);
 
-        AddOrphanTx(tx);
+        AddOrphanTx(tx, std::vector<unsigned char>());
     }
 
     // This really-big orphan should be ignored:
@@ -202,7 +298,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         for (unsigned int j = 1; j < tx.vin.size(); j++)
             tx.vin[j].scriptSig = tx.vin[0].scriptSig;
 
-        BOOST_CHECK(!AddOrphanTx(tx));
+        BOOST_CHECK(!AddOrphanTx(tx, std::vector<unsigned char>()));
     }
 
     // Test LimitOrphanTxSize() function:
@@ -217,6 +313,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
 
 BOOST_AUTO_TEST_CASE(DoS_checkSig)
 {
+    LOCK(cs_main);
     // Test signature caching code (see key.cpp Verify() methods)
 
     CKey key;
@@ -238,7 +335,7 @@ BOOST_AUTO_TEST_CASE(DoS_checkSig)
         tx.vout[0].nValue = 1*CENT;
         tx.vout[0].scriptPubKey.SetDestination(key.GetPubKey().GetID());
 
-        AddOrphanTx(tx);
+        AddOrphanTx(tx, std::vector<unsigned char>());
     }
 
     // Create a transaction that depends on orphans:

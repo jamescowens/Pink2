@@ -22,7 +22,7 @@ BEGIN
             VALUE "FileDescription",    "Pinkcoin-Qt (OSS GUI client for Pinkcoin)"
             VALUE "FileVersion",        VER_FILEVERSION_STR
             VALUE "InternalName",       "Pinkcoin-qt"
-            VALUE "LegalCopyright",     "2009-2014 The Bitcoin developers, 2012-2014 The NovaCoin & PPCoin developers, 2014 The BlackCoin developers, 2014 The Jumbucks developers, 2015 The Genstake developers, 2016-2017 The Pinkcoin Developers"
+            VALUE "LegalCopyright",     "2009-2014 The Bitcoin developers, 2012-2014 The NovaCoin & PPCoin developers, 2014 The BlackCoin developers, 2014 The Jumbucks developers, 2015 The Genstake developers, 2016-2026 The Pinkcoin Developers"
             VALUE "LegalTrademarks1",   "Distributed under the MIT/X11 software license, see the accompanying file COPYING or http://www.opensource.org/licenses/mit-license.php."
             VALUE "OriginalFilename",   "Pinkcoin-qt.exe"
             VALUE "ProductName",        "Pinkcoin-Qt"

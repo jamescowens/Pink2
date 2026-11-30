@@ -1,4 +1,4 @@
-# Copyright (c) 2024 The Pinkcoin developers
+# Copyright (c) 2026 The Pinkcoin developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 

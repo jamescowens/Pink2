@@ -11,6 +11,7 @@
 #include "compat.h"
 
 extern int nConnectTimeout;
+extern int nSocksHandshakeTimeout;
 extern bool fNameLookup;
 
 #ifdef WIN32

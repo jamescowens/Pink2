@@ -63,7 +63,7 @@ CCriticalSection cs_vNodes;
 map<CInv, CDataStream> mapRelay;
 deque<pair<int64_t, CInv> > vRelayExpiration;
 CCriticalSection cs_mapRelay;
-map<CInv, int64_t> mapAlreadyAskedFor;
+limitedmap<CInv, int64_t> mapAlreadyAskedFor(MAPASKFOR_MAX_SZ);
 
 static deque<string> vOneShots;
 CCriticalSection cs_vOneShots;
@@ -417,6 +417,18 @@ uint64_t CNode::nTotalBytesSent = 0;
 CCriticalSection CNode::cs_totalBytesRecv;
 CCriticalSection CNode::cs_totalBytesSent;
 
+bool InboundFromAddressAllowed(const CNetAddr& addr)
+{
+    if (addr.IsLocal())
+        return true;
+    int nFromAddr = 0;
+    LOCK(cs_vNodes);
+    BOOST_FOREACH(CNode* pnode, vNodes)
+        if (pnode->fInbound && !pnode->fDisconnect && (CNetAddr)pnode->addr == addr)
+            nFromAddr++;
+    return nFromAddr < MAX_INBOUND_PER_ADDRESS;
+}
+
 CNode* FindNode(const CNetAddr& ip)
 {
     {
@@ -547,9 +559,13 @@ void CNode::PushVersion()
 std::map<CNetAddr, int64_t> CNode::setBanned;
 CCriticalSection CNode::cs_setBanned;
 
+static int64_t nNextBannedSweep = 0;
+
 void CNode::ClearBanned()
 {
+    LOCK(cs_setBanned);
     setBanned.clear();
+    nNextBannedSweep = 0;
 }
 
 bool CNode::IsBanned(CNetAddr ip)
@@ -568,6 +584,51 @@ bool CNode::IsBanned(CNetAddr ip)
     return fResult;
 }
 
+// Bans addr until nBanUntil (adjusted time), or longer if it is already
+// banned for longer. Bans that have ended leave the list at a sweep, at most
+// every BANNED_SWEEP_INTERVAL (at once after the clock steps back), and at
+// MAX_BANNED_ADDRESSES the ban that ends soonest gives way, so the list stays
+// bounded.
+void CNode::Ban(const CNetAddr& addr, int64_t nBanUntil)
+{
+    LOCK(cs_setBanned);
+    int64_t nNow = GetAdjustedTime();
+    if (nNow >= nNextBannedSweep || nNextBannedSweep > nNow + BANNED_SWEEP_INTERVAL)
+    {
+        nNextBannedSweep = nNow + BANNED_SWEEP_INTERVAL;
+        for (std::map<CNetAddr, int64_t>::iterator it = setBanned.begin(); it != setBanned.end(); )
+        {
+            if (it->second <= nNow)
+                setBanned.erase(it++);
+            else
+                ++it;
+        }
+    }
+
+    std::map<CNetAddr, int64_t>::iterator it = setBanned.find(addr);
+    if (it != setBanned.end())
+    {
+        if (it->second < nBanUntil)
+            it->second = nBanUntil;
+        return;
+    }
+    if (setBanned.size() >= MAX_BANNED_ADDRESSES)
+    {
+        std::map<CNetAddr, int64_t>::iterator itSoonest = setBanned.begin();
+        for (it = setBanned.begin(); it != setBanned.end(); ++it)
+            if (it->second < itSoonest->second)
+                itSoonest = it;
+        setBanned.erase(itSoonest);
+    }
+    setBanned[addr] = nBanUntil;
+}
+
+unsigned int CNode::GetBannedCount()
+{
+    LOCK(cs_setBanned);
+    return setBanned.size();
+}
+
 bool CNode::Misbehaving(int howmuch)
 {
     if (addr.IsLocal())
@@ -581,11 +642,7 @@ bool CNode::Misbehaving(int howmuch)
     {
         int64_t banTime = GetAdjustedTime()+GetArg("-bantime", 60*60*24);  // Default 24-hour ban
         printf("Misbehaving: %s (%d -> %d) DISCONNECTING\n", addr.ToString().c_str(), nMisbehavior-howmuch, nMisbehavior);
-        {
-            LOCK(cs_setBanned);
-            if (setBanned[addr] < banTime)
-                setBanned[addr] = banTime;
-        }
+        Ban(addr, banTime);
         CloseSocketDisconnect();
         return true;
     } else
@@ -605,7 +662,7 @@ void CNode::copyStats(CNodeStats &stats)
     X(nTimeConnected);
     X(addrName);
     X(nVersion);
-    X(strSubVer);
+    X(cleanSubVer);
     X(fInbound);
     X(nStartingHeight);
     X(nMisbehavior);
@@ -710,7 +767,6 @@ int CNetMessage::readHeader(const char *pch, unsigned int nBytes)
 
     // switch state to reading message data
     in_data = true;
-    vRecv.resize(hdr.nMessageSize);
 
     return nCopy;
 }
@@ -719,6 +775,11 @@ int CNetMessage::readData(const char *pch, unsigned int nBytes)
 {
     unsigned int nRemaining = hdr.nMessageSize - nDataPos;
     unsigned int nCopy = std::min(nRemaining, nBytes);
+
+    if (vRecv.size() < nDataPos + nCopy) {
+        // Allocate up to 256 KiB ahead, but never more than the total message size.
+        vRecv.resize(std::min(hdr.nMessageSize, nDataPos + nCopy + 256 * 1024));
+    }
 
     memcpy(&vRecv[nDataPos], pch, nCopy);
     nDataPos += nCopy;
@@ -974,6 +1035,12 @@ void ThreadSocketHandler2(void* parg)
             else if (CNode::IsBanned(addr))
             {
                 printf("connection from %s dropped (banned)\n", addr.ToString().c_str());
+                closesocket(hSocket);
+            }
+            else if (!InboundFromAddressAllowed(addr))
+            {
+                if (fDebugNet)
+                    printf("connection from %s dropped (%d inbound from that address)\n", addr.ToString().c_str(), MAX_INBOUND_PER_ADDRESS);
                 closesocket(hSocket);
             }
             else
@@ -1771,6 +1838,8 @@ void ThreadMessageHandler2(void* parg)
                 pnode->AddRef();
         }
 
+        bool fSleep = true;
+
         // Poll the connected nodes for messages
         CNode* pnodeTrickle = NULL;
         if (!vNodesCopy.empty())
@@ -1784,8 +1853,14 @@ void ThreadMessageHandler2(void* parg)
             {
                 TRY_LOCK(pnode->cs_vRecvMsg, lockRecv);
                 if (lockRecv)
+                {
                     if (!ProcessMessages(pnode))
                         pnode->CloseSocketDisconnect();
+                    // Requests still queued and room to answer them: come
+                    // back without waiting.
+                    if (!pnode->vRecvGetData.empty() && pnode->nSendSize < SendBufferSize())
+                        fSleep = false;
+                }
             }
             if (fShutdown)
                 return;
@@ -1810,7 +1885,8 @@ void ThreadMessageHandler2(void* parg)
         // Reduce vnThreadsRunning so StopNode has permission to exit while
         // we're sleeping, but we must always check fShutdown after doing this.
         vnThreadsRunning[THREAD_MESSAGEHANDLER]--;
-        MilliSleep(100);
+        if (fSleep)
+            MilliSleep(100);
         if (fRequestShutdown)
             StartShutdown();
         vnThreadsRunning[THREAD_MESSAGEHANDLER]++;
