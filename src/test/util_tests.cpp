@@ -1,3 +1,4 @@
+#include <limits>
 #include <vector>
 #include <boost/test/unit_test.hpp>
 #include <boost/foreach.hpp>
@@ -53,6 +54,44 @@ BOOST_AUTO_TEST_CASE(util_MedianFilter)
 
     filter.input(0); // [0 3 7 18 30]
     BOOST_CHECK_EQUAL(filter.median(), 7);
+}
+
+BOOST_AUTO_TEST_CASE(util_MedianFilter_extremes)
+{
+    // The two middle values are averaged without overflowing, rounded toward
+    // zero as (a + b) / 2 is whenever the sum fits.
+    const int64_t nMax = std::numeric_limits<int64_t>::max();
+    const int64_t nMin = std::numeric_limits<int64_t>::min();
+
+    CMedianFilter<int64_t> filterMax(2, nMax);
+    filterMax.input(nMax);
+    BOOST_CHECK_EQUAL(filterMax.median(), nMax);
+
+    CMedianFilter<int64_t> filterNearMax(2, nMax - 1);
+    filterNearMax.input(nMax);
+    BOOST_CHECK_EQUAL(filterNearMax.median(), nMax - 1);
+
+    CMedianFilter<int64_t> filterMin(2, nMin);
+    filterMin.input(nMin);
+    BOOST_CHECK_EQUAL(filterMin.median(), nMin);
+
+    CMedianFilter<int64_t> filterNearMin(2, nMin + 1);
+    filterNearMin.input(nMin);
+    BOOST_CHECK_EQUAL(filterNearMin.median(), nMin + 1);
+
+    CMedianFilter<int64_t> filterSpan(2, nMin);
+    filterSpan.input(nMax);
+    BOOST_CHECK_EQUAL(filterSpan.median(), 0);
+
+    CMedianFilter<int64_t> filterSmall(2, -4);
+    filterSmall.input(-3); // [-4 -3]
+    BOOST_CHECK_EQUAL(filterSmall.median(), -3);
+    filterSmall.input(4); // [-3 4]
+    BOOST_CHECK_EQUAL(filterSmall.median(), 0);
+
+    CMedianFilter<int> filterInt(2, std::numeric_limits<int>::max());
+    filterInt.input(std::numeric_limits<int>::max());
+    BOOST_CHECK_EQUAL(filterInt.median(), std::numeric_limits<int>::max());
 }
 
 static const unsigned char ParseHex_expected[65] = {

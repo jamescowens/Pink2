@@ -1244,6 +1244,10 @@ void CompareTimeWithPeers(const std::vector<int64_t>& vSorted)
 
 void AddTimeData(const CNetAddr& ip, int64_t nTime, bool fSyncTime)
 {
+    // A timestamp before 1970 can't be right; counting it as 0 also keeps the
+    // subtraction below from overflowing.
+    if (nTime < 0)
+        nTime = 0;
     int64_t nOffsetSample = nTime - GetTime();
 
     // Ignore duplicates
@@ -1272,11 +1276,13 @@ void AddTimeData(const CNetAddr& ip, int64_t nTime, bool fSyncTime)
     // So we should hold off on fixing this and clean it up as part of
     // a timing cleanup that strengthens it in a number of other ways.
     //
-    // No time offset adjustment. Just Compare node
-    // local time with peers and displays warning if offset it to big.
+    // Without -synctime the samples are not applied to the offset; they only
+    // decide whether to warn that the computer's clock looks wrong. As with
+    // -synctime below, that check runs only when the median sample is 30 s or
+    // more off.
     if (!fSyncTime)
     {
-        if (vTimeOffsets.size() >= 5)
+        if (vTimeOffsets.size() >= 5 && abs64(vTimeOffsets.median()) >= 30)
             CompareTimeWithPeers(vTimeOffsets.sorted());
     }
     else if (vTimeOffsets.size() >= 5 && vTimeOffsets.size() % 2 == 1)
