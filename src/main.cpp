@@ -3344,7 +3344,9 @@ bool LoadBlockIndex(bool fAllowNew)
         assert(block.hashMerkleRoot == uint256("0x96f872319c330aadbdc18543e27a305c6ab046801cfc81e20a004f3b26fad891"));
         block.print();
         assert(block.GetHash(true) == (!fTestNet ? hashGenesisBlock : hashGenesisBlockTestNet));
-        assert(block.CheckBlock());
+        // A wrong system clock can fail CheckBlock.
+        if (!block.CheckBlock())
+            return error("LoadBlockIndex() : genesis block failed CheckBlock, check the system clock");
 
         // Start new block file
         unsigned int nFile;
