@@ -592,7 +592,13 @@ public:
         }
         else // Even number of elements
         {
-            return (vSorted[size/2-1] + vSorted[size/2]) / 2;
+            // The mean of the two middle values, rounded toward zero as
+            // (a + b) / 2 is, but without overflowing when a + b doesn't fit.
+            T a = vSorted[size/2-1];
+            T b = vSorted[size/2];
+            if ((a < 0) != (b < 0))
+                return (a + b) / 2;
+            return a / 2 + b / 2 + (a % 2 + b % 2) / 2;
         }
     }
 
