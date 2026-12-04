@@ -78,7 +78,7 @@ public:
             while (dbSmsg.NextSmesg(it, sPrefix, chKey, smsgStored))
             {
                 uint32_t nPayload = smsgStored.vchMessage.size() - SMSG_HDR_LEN;
-                if (SecureMsgDecrypt(false, smsgStored.sAddrTo, &smsgStored.vchMessage[0], &smsgStored.vchMessage[SMSG_HDR_LEN], nPayload, msg) == 0)
+                if (SecureMsgDecrypt(false, smsgStored.sAddrTo, smsgStored.vchMessage.data(), smsgStored.vchMessage.data() + SMSG_HDR_LEN, nPayload, msg) == 0)
                 {
                     label = parent->getWalletModel()->getAddressTableModel()->labelForAddress(QString::fromStdString(msg.sFromAddress));
 
@@ -106,7 +106,7 @@ public:
             while (dbSmsg.NextSmesg(it, sPrefix, chKey, smsgStored))
             {
                 uint32_t nPayload = smsgStored.vchMessage.size() - SMSG_HDR_LEN;
-                if (SecureMsgDecrypt(false, smsgStored.sAddrOutbox, &smsgStored.vchMessage[0], &smsgStored.vchMessage[SMSG_HDR_LEN], nPayload, msg) == 0)
+                if (SecureMsgDecrypt(false, smsgStored.sAddrOutbox, smsgStored.vchMessage.data(), smsgStored.vchMessage.data() + SMSG_HDR_LEN, nPayload, msg) == 0)
                 {
                     label = parent->getWalletModel()->getAddressTableModel()->labelForAddress(QString::fromStdString(smsgStored.sAddrTo));
 
@@ -141,7 +141,7 @@ public:
         QDateTime received_datetime;
 
         uint32_t nPayload = smsgStored.vchMessage.size() - SMSG_HDR_LEN;
-        if (SecureMsgDecrypt(false, smsgStored.sAddrTo, &smsgStored.vchMessage[0], &smsgStored.vchMessage[SMSG_HDR_LEN], nPayload, msg) == 0)
+        if (SecureMsgDecrypt(false, smsgStored.sAddrTo, smsgStored.vchMessage.data(), smsgStored.vchMessage.data() + SMSG_HDR_LEN, nPayload, msg) == 0)
         {
             label = parent->getWalletModel()->getAddressTableModel()->labelForAddress(QString::fromStdString(msg.sFromAddress));
 
@@ -155,7 +155,7 @@ public:
             vchKey.resize(18);
             memcpy(&vchKey[0],  sPrefix.data(),  2);
             memcpy(&vchKey[2],  &psmsg->timestamp, 8);
-            memcpy(&vchKey[10], &smsgStored.vchMessage[SMSG_HDR_LEN], 8);    // sample
+            memcpy(&vchKey[10], smsgStored.vchMessage.data() + SMSG_HDR_LEN, 8);    // sample
 
             addMessageEntry(MessageTableEntry(vchKey,
                                               MessageTableEntry::Received,
@@ -179,7 +179,7 @@ public:
         QDateTime received_datetime;
 
         uint32_t nPayload = smsgStored.vchMessage.size() - SMSG_HDR_LEN;
-        if (SecureMsgDecrypt(false, smsgStored.sAddrOutbox, &smsgStored.vchMessage[0], &smsgStored.vchMessage[SMSG_HDR_LEN], nPayload, msg) == 0)
+        if (SecureMsgDecrypt(false, smsgStored.sAddrOutbox, smsgStored.vchMessage.data(), smsgStored.vchMessage.data() + SMSG_HDR_LEN, nPayload, msg) == 0)
         {
             label = parent->getWalletModel()->getAddressTableModel()->labelForAddress(QString::fromStdString(smsgStored.sAddrTo));
 
@@ -192,7 +192,7 @@ public:
             vchKey.resize(18);
             memcpy(&vchKey[0],  sPrefix.data(),  2);
             memcpy(&vchKey[2],  &psmsg->timestamp, 8);
-            memcpy(&vchKey[10], &smsgStored.vchMessage[SMSG_HDR_LEN], 8);    // sample
+            memcpy(&vchKey[10], smsgStored.vchMessage.data() + SMSG_HDR_LEN, 8);    // sample
 
             addMessageEntry(MessageTableEntry(vchKey,
                                               MessageTableEntry::Sent,

@@ -637,7 +637,7 @@ Value smsginbox(const Array& params, bool fHelp)
                     continue;
                 
                 uint32_t nPayload = smsgStored.vchMessage.size() - SMSG_HDR_LEN;
-                if (SecureMsgDecrypt(false, smsgStored.sAddrTo, &smsgStored.vchMessage[0], &smsgStored.vchMessage[SMSG_HDR_LEN], nPayload, msg) == 0)
+                if (SecureMsgDecrypt(false, smsgStored.sAddrTo, smsgStored.vchMessage.data(), smsgStored.vchMessage.data() + SMSG_HDR_LEN, nPayload, msg) == 0)
                 {
                     Object objM;
                     objM.push_back(Pair("received", getTimeString(smsgStored.timeReceived, cbuf, sizeof(cbuf))));
@@ -739,7 +739,7 @@ Value smsgoutbox(const Array& params, bool fHelp)
             {
                 uint32_t nPayload = smsgStored.vchMessage.size() - SMSG_HDR_LEN;
                 
-                if (SecureMsgDecrypt(false, smsgStored.sAddrOutbox, &smsgStored.vchMessage[0], &smsgStored.vchMessage[SMSG_HDR_LEN], nPayload, msg) == 0)
+                if (SecureMsgDecrypt(false, smsgStored.sAddrOutbox, smsgStored.vchMessage.data(), smsgStored.vchMessage.data() + SMSG_HDR_LEN, nPayload, msg) == 0)
                 {
                     Object objM;
                     objM.push_back(Pair("sent", getTimeString(msg.timestamp, cbuf, sizeof(cbuf))));
