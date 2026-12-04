@@ -272,8 +272,8 @@ void CKey::MakeNewKey(bool fCompressed)
 
 bool CKey::SetPrivKey(const CPrivKey& vchPrivKey)
 {
-    const unsigned char* pbegin = &vchPrivKey[0];
-    if (d2i_ECPrivateKey(&pkey, &pbegin, vchPrivKey.size()))
+    const unsigned char* pbegin = vchPrivKey.data();
+    if (!vchPrivKey.empty() && d2i_ECPrivateKey(&pkey, &pbegin, vchPrivKey.size()))
     {
         // In testing, d2i_ECPrivateKey can return true
         // but fill in pkey with a key that fails
@@ -345,8 +345,8 @@ CPrivKey CKey::GetPrivKey() const
 
 bool CKey::SetPubKey(const CPubKey& vchPubKey)
 {
-    const unsigned char* pbegin = &vchPubKey.vchPubKey[0];
-    if (o2i_ECPublicKey(&pkey, &pbegin, vchPubKey.vchPubKey.size()))
+    const unsigned char* pbegin = vchPubKey.vchPubKey.data();
+    if (!vchPubKey.vchPubKey.empty() && o2i_ECPublicKey(&pkey, &pbegin, vchPubKey.vchPubKey.size()))
     {
         fSet = true;
         if (vchPubKey.vchPubKey.size() == 33)

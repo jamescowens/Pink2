@@ -1,7 +1,12 @@
 #include <boost/test/unit_test.hpp>
+#include <boost/filesystem.hpp>
 
+#include <cstdio>
 #include <string>
+#include <vector>
 
+#include "addrman.h"
+#include "db.h"
 #include "main.h"
 #include "net.h"
 #include "util.h"
@@ -78,6 +83,33 @@ BOOST_AUTO_TEST_CASE(version_subversion_shown_clean)
     CNodeStats stats;
     node.copyStats(stats);
     BOOST_CHECK_EQUAL(stats.cleanSubVer, "/Pinkcoin:s/b");
+}
+
+// A peers.dat too short to hold any addresses is refused: an empty file, and
+// one that holds only the checksum of no data.
+BOOST_AUTO_TEST_CASE(addrdb_read_short_file)
+{
+    boost::filesystem::path pathAddr = GetDataDir() / "peers.dat";
+    BOOST_REQUIRE(!boost::filesystem::exists(pathAddr));
+
+    std::vector<unsigned char> vchNone;
+    uint256 hashNone = Hash(vchNone.begin(), vchNone.end());
+    const std::vector<unsigned char> vchFiles[2] = {
+        std::vector<unsigned char>(),
+        std::vector<unsigned char>(hashNone.begin(), hashNone.end()),
+    };
+    for (int i = 0; i < 2; i++)
+    {
+        FILE* fp = fopen(pathAddr.string().c_str(), "wb");
+        BOOST_REQUIRE(fp);
+        BOOST_REQUIRE_EQUAL(fwrite(vchFiles[i].data(), 1, vchFiles[i].size(), fp), vchFiles[i].size());
+        fclose(fp);
+
+        CAddrMan addrman;
+        BOOST_CHECK(!CAddrDB().Read(addrman));
+        BOOST_CHECK_EQUAL(addrman.size(), 0);
+    }
+    boost::filesystem::remove(pathAddr);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -42,4 +42,17 @@ BOOST_AUTO_TEST_CASE(varints)
 
 }
 
+// A stream built from a byte vector holds exactly those bytes, none for an empty one.
+BOOST_AUTO_TEST_CASE(datastream_from_byte_vector)
+{
+    CDataStream ssEmpty(vector<unsigned char>(), SER_DISK, 0);
+    BOOST_CHECK(ssEmpty.empty());
+
+    const unsigned char bytes[] = {0x00, 0x7f, 0x80, 0xff};
+    CDataStream ss(vector<unsigned char>(bytes, bytes + sizeof(bytes)), SER_DISK, 0);
+    BOOST_REQUIRE_EQUAL(ss.size(), sizeof(bytes));
+    for (unsigned int i = 0; i < sizeof(bytes); i++)
+        BOOST_CHECK_EQUAL((unsigned char)ss[i], bytes[i]);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
