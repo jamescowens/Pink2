@@ -438,6 +438,7 @@ int StealthSecretSpend(ec_secret& scanSecret, ec_point& ephemPubkey, ec_secret& 
     BIGNUM* bnc             = NULL;
     BIGNUM* bnOrder         = NULL;
     BIGNUM* bnSpend         = NULL;
+    int nSpendBytes         = 0;
     
     EC_GROUP* ecgrp = EC_GROUP_new_by_curve_name(NID_secp256k1);
     
@@ -542,8 +543,11 @@ int StealthSecretSpend(ec_secret& scanSecret, ec_point& ephemPubkey, ec_secret& 
         goto End;
     };
     
-    if (BN_num_bytes(bnSpend) != (int) ec_secret_size
-        || BN_bn2bin(bnSpend, &secretOut.e[0]) != (int) ec_secret_size)
+    // -- a key is 32 bytes, zero-padded on the left when its top bytes are zero
+    nSpendBytes = BN_num_bytes(bnSpend);
+    memset(&secretOut.e[0], 0, ec_secret_size);
+    if (nSpendBytes > (int) ec_secret_size
+        || BN_bn2bin(bnSpend, &secretOut.e[ec_secret_size - nSpendBytes]) != nSpendBytes)
     {
         printf("StealthSecretSpend(): bnSpend incorrect length.\n");
         rv = 1;
@@ -575,6 +579,7 @@ int StealthSharedToSecretSpend(ec_secret& sharedS, ec_secret& spendSecret, ec_se
     BIGNUM* bnc             = NULL;
     BIGNUM* bnOrder         = NULL;
     BIGNUM* bnSpend         = NULL;
+    int nSpendBytes         = 0;
     
     EC_GROUP* ecgrp = EC_GROUP_new_by_curve_name(NID_secp256k1);
     
@@ -629,8 +634,11 @@ int StealthSharedToSecretSpend(ec_secret& sharedS, ec_secret& spendSecret, ec_se
         goto End;
     };
     
-    if (BN_num_bytes(bnSpend) != (int) ec_secret_size
-        || BN_bn2bin(bnSpend, &secretOut.e[0]) != (int) ec_secret_size)
+    // -- a key is 32 bytes, zero-padded on the left when its top bytes are zero
+    nSpendBytes = BN_num_bytes(bnSpend);
+    memset(&secretOut.e[0], 0, ec_secret_size);
+    if (nSpendBytes > (int) ec_secret_size
+        || BN_bn2bin(bnSpend, &secretOut.e[ec_secret_size - nSpendBytes]) != nSpendBytes)
     {
         printf("StealthSecretSpend(): bnSpend incorrect length.\n");
         rv = 1;
