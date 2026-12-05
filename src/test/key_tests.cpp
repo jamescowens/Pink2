@@ -167,4 +167,16 @@ BOOST_AUTO_TEST_CASE(key_test1)
     }
 }
 
+// An empty public or private key encoding is not a key.
+BOOST_AUTO_TEST_CASE(key_empty_encodings)
+{
+    CKey keyPub;
+    BOOST_CHECK(!keyPub.SetPubKey(CPubKey()));
+    BOOST_CHECK(keyPub.IsNull());
+
+    CKey keyPriv;
+    BOOST_CHECK(!keyPriv.SetPrivKey(CPrivKey()));
+    BOOST_CHECK(keyPriv.IsNull());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

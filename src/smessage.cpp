@@ -164,8 +164,8 @@ bool SecMsgCrypter::Decrypt(unsigned char* chCiphertext, uint32_t nCipher, std::
         throw std::runtime_error("Error allocating cipher context");
 
     if (fOk) fOk = EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, &chKey[0], &chIV[0]);
-    if (fOk) fOk = EVP_DecryptUpdate(ctx, &vchPlaintext[0], &nPLen, &chCiphertext[0], nCipher);
-    if (fOk) fOk = EVP_DecryptFinal_ex(ctx, (&vchPlaintext[0])+nPLen, &nFLen);
+    if (fOk) fOk = EVP_DecryptUpdate(ctx, vchPlaintext.data(), &nPLen, chCiphertext, nCipher);
+    if (fOk) fOk = EVP_DecryptFinal_ex(ctx, vchPlaintext.data() + nPLen, &nFLen);
     EVP_CIPHER_CTX_free(ctx);
 
     if (!fOk)
@@ -739,8 +739,8 @@ void ThreadSecureMsgPow(void* parg)
                     break;
             }
             
-            unsigned char* pHeader = &smsgStored.vchMessage[0];
-            unsigned char* pPayload = &smsgStored.vchMessage[SMSG_HDR_LEN];
+            unsigned char* pHeader = smsgStored.vchMessage.data();
+            unsigned char* pPayload = smsgStored.vchMessage.data() + SMSG_HDR_LEN;
             SecureMessage* psmsg = (SecureMessage*) pHeader;
             
             // -- do proof of work
@@ -925,8 +925,24 @@ int SecureMsgBuildBucketSet()
                 };
                 token.timestamp = smsg.timestamp;
                 
-                if (smsg.nPayload < 8)
+                // -- each record is read at its own length: a record longer
+                //    than any message ends the file, and one shorter than any
+                //    message a sender builds is passed over whole
+                if (smsg.nPayload > SMSG_MAX_MSG_WORST)
+                {
+                    printf("Error: record length %u is over the largest message, in %s.\n", smsg.nPayload, fileName.c_str());
+                    break;
+                };
+                
+                if (smsg.nPayload < SMSG_MIN_PAYLOAD)
+                {
+                    if (fseek(fp, smsg.nPayload, SEEK_CUR) != 0)
+                    {
+                        printf("fseek, strerror: %s.\n", strerror(errno));
+                        break;
+                    };
                     continue;
+                };
                 
                 if (fread(token.sample, sizeof(unsigned char), 8, fp) != 8)
                 {
@@ -1399,7 +1415,7 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
         uint32_t nShowBuckets = 0;
         
         
-        unsigned char *p = &vchData[4];
+        unsigned char *p = vchData.data() + 4;
         for (uint32_t i = 0; i < nInvBuckets; ++i)
         {
             int64_t time;
@@ -1495,7 +1511,15 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
         uint32_t nBuckets;
         memcpy(&nBuckets, &vchData[0], 4);
         
-        if (vchData.size() < 4 + nBuckets * 8)
+        // -- Check no of buckets, as for smsgInv:
+        if (nBuckets > (SMSG_RETENTION / SMSG_BUCKET_LEN) + 1) // +1 for some leeway
+        {
+            printf("Peer asked for more buckets than possible %u, %u.\n", nBuckets, (SMSG_RETENTION / SMSG_BUCKET_LEN));
+            pfrom->Misbehaving(1);
+            return false;
+        };
+        
+        if ((vchData.size() - 4) / 8 < nBuckets)
             return false;
         
         if (fDebugSmsg)
@@ -1505,11 +1529,15 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
         std::set<SecMsgToken>::iterator it;
         
         std::vector<unsigned char> vchDataOut;
+        std::set<int64_t> setShown;     // -- each bucket is answered once
         int64_t time;
-        unsigned char* pIn = &vchData[4];
+        unsigned char* pIn = vchData.data() + 4;
         for (uint32_t i = 0; i < nBuckets; ++i, pIn += 8)
         {
             memcpy(&time, pIn, 8);
+            
+            if (!setShown.insert(time).second)
+                continue;
             
             itb = smsgBuckets.find(time);
             if (itb == smsgBuckets.end())
@@ -1529,7 +1557,7 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
             };
             memcpy(&vchDataOut[0], &time, 8);
             
-            unsigned char* p = &vchDataOut[8];
+            unsigned char* p = vchDataOut.data() + 8;
             for (it = tokenSet.begin(); it != tokenSet.end(); ++it)
             {
                 memcpy(p, &it->timestamp, 8);
@@ -1589,7 +1617,7 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
         std::set<SecMsgToken>& tokenSet = smsgBuckets[time].setTokens;
         std::set<SecMsgToken>::iterator it;
         SecMsgToken token;
-        unsigned char* p = &vchData[8];
+        unsigned char* p = vchData.data() + 8;
         
         for (int i = 0; i < n; ++i)
         {
@@ -1656,7 +1684,7 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
         std::set<SecMsgToken>& tokenSet = itb->second.setTokens;
         std::set<SecMsgToken>::iterator it;
         SecMsgToken token;
-        unsigned char* p = &vchData[8];
+        unsigned char* p = vchData.data() + 8;
         for (int i = 0; i < n; ++i)
         {
             memcpy(&token.timestamp, p, 8);
@@ -1854,7 +1882,7 @@ bool SecureMsgSendData(CNode* pto, bool fSendTrickle)
             uint32_t nBucketsShown = 0;
             vchData.resize(4);
             
-            unsigned char* p = &vchData[4];
+            unsigned char* p = vchData.data() + 4;
             for (it = smsgBuckets.begin(); it != smsgBuckets.end(); ++it)
             {
                 SecMsgBucket &bkt = it->second;
@@ -2294,14 +2322,14 @@ bool SecureMsgScanBuckets()
                     return 1;
                 };
                 
-                if (fread(&vchData[0], sizeof(unsigned char), smsg.nPayload, fp) != smsg.nPayload)
+                if (fread(vchData.data(), sizeof(unsigned char), smsg.nPayload, fp) != smsg.nPayload)
                 {
                     printf("fread data failed: %s\n", strerror(errno));
                     break;
                 };
                 
                 // -- don't report to gui, 
-                int rv = SecureMsgScanMessage(&smsg.hash[0], &vchData[0], smsg.nPayload, false);
+                int rv = SecureMsgScanMessage(&smsg.hash[0], vchData.data(), smsg.nPayload, false);
                 
                 if (rv == 0)
                 {
@@ -2442,14 +2470,14 @@ int SecureMsgWalletUnlocked()
                     return 1;
                 };
                 
-                if (fread(&vchData[0], sizeof(unsigned char), smsg.nPayload, fp) != smsg.nPayload)
+                if (fread(vchData.data(), sizeof(unsigned char), smsg.nPayload, fp) != smsg.nPayload)
                 {
                     printf("fread data failed: %s\n", strerror(errno));
                     break;
                 };
                 
                 // -- don't report to gui, 
-                int rv = SecureMsgScanMessage(&smsg.hash[0], &vchData[0], smsg.nPayload, false);
+                int rv = SecureMsgScanMessage(&smsg.hash[0], vchData.data(), smsg.nPayload, false);
                 
                 if (rv == 0)
                 {
@@ -2538,6 +2566,12 @@ int SecureMsgScanMessage(unsigned char *pHeader, unsigned char *pPayload, uint32
     
     if (fDebugSmsg)
         printf("SecureMsgScanMessage()\n");
+    
+    if (nPayload < SMSG_MIN_PAYLOAD)
+    {
+        printf("Error: payload is too short.\n");
+        return 1;
+    };
     
     if (pwalletMain->IsLocked())
     {
@@ -2816,16 +2850,25 @@ int SecureMsgRetrieve(SecMsgToken &token, std::vector<unsigned char>& vchData)
         return 1;
     };
     
+    // -- the stored length is checked before it is used
+    if (smsg.nPayload < SMSG_MIN_PAYLOAD || smsg.nPayload > SMSG_MAX_MSG_WORST)
+    {
+        printf("SecureMsgRetrieve(): message length out of range, %u.\n", smsg.nPayload);
+        fclose(fp);
+        return 1;
+    };
+    
     try {
         vchData.resize(SMSG_HDR_LEN + smsg.nPayload);
     } catch (std::exception& e) {
         printf("SecureMsgRetrieve(): Could not resize vchData, %u, %s\n", SMSG_HDR_LEN + smsg.nPayload, e.what());
+        fclose(fp);
         return 1;
     };
     
     memcpy(&vchData[0], &smsg.hash[0], SMSG_HDR_LEN);
     errno = 0;
-    if (fread(&vchData[SMSG_HDR_LEN], sizeof(unsigned char), smsg.nPayload, fp) != smsg.nPayload)
+    if (fread(vchData.data() + SMSG_HDR_LEN, sizeof(unsigned char), smsg.nPayload, fp) != smsg.nPayload)
     {
         printf("fread data failed: %s. Wanted %u bytes.\n", strerror(errno), smsg.nPayload);
         fclose(fp);
@@ -2892,22 +2935,33 @@ int SecureMsgReceive(CNode* pfrom, std::vector<unsigned char>& vchData)
     
     for (uint32_t i = 0; i < nBunch; ++i)
     {
+        // -- each message is checked against the data received before it is used
         if (vchData.size() - n < SMSG_HDR_LEN)
         {
             printf("Error: not enough data sent, n = %u.\n", n);
             break;
         };
         
-        SecureMessage* psmsg = (SecureMessage*) &vchData[n];
+        unsigned char* pHeader = vchData.data() + n;
+        SecureMessage* psmsg = (SecureMessage*) pHeader;
+        uint32_t nPayload = psmsg->nPayload;
+        if (nPayload > vchData.size() - n - SMSG_HDR_LEN)
+        {
+            printf("Error: message is longer than the data sent, n = %u.\n", n);
+            break;
+        };
+        unsigned char* pPayload = pHeader + SMSG_HDR_LEN;
+        n += SMSG_HDR_LEN + nPayload;
         
         int rv;
-        if ((rv = SecureMsgValidate(&vchData[n], &vchData[n + SMSG_HDR_LEN], psmsg->nPayload)) != 0)
+        if ((rv = SecureMsgValidate(pHeader, pPayload, nPayload)) != 0)
         {
             // message dropped
             if (rv == 2) // invalid proof of work
             {
                 pfrom->Misbehaving(10);
             } else
+            if (rv != 6) // shorter than any message a sender builds: dropped without a score
             {
                 pfrom->Misbehaving(1);
             };
@@ -2915,18 +2969,16 @@ int SecureMsgReceive(CNode* pfrom, std::vector<unsigned char>& vchData)
         };
         
         // -- store message, but don't hash bucket
-        if (SecureMsgStore(&vchData[n], &vchData[n + SMSG_HDR_LEN], psmsg->nPayload, false) != 0)
+        if (SecureMsgStore(pHeader, pPayload, nPayload, false) != 0)
         {
             // message dropped
             break; // continue?
         };
         
-        if (SecureMsgScanMessage(&vchData[n], &vchData[n + SMSG_HDR_LEN], psmsg->nPayload, true) != 0)
+        if (SecureMsgScanMessage(pHeader, pPayload, nPayload, true) != 0)
         {
             // message recipient is not this node (or failed)
         };
-        
-        n += SMSG_HDR_LEN + psmsg->nPayload;
     };
     
     // -- if messages have been added, bucket must exist now
@@ -3149,6 +3201,7 @@ int SecureMsgValidate(unsigned char *pHeader, unsigned char *pPayload, uint32_t 
         3 checksum mismatch
         4 invalid version
         5 payload is too large
+        6 payload is too short
     */
     SecureMessage* psmsg = (SecureMessage*) pHeader;
     
@@ -3157,6 +3210,9 @@ int SecureMsgValidate(unsigned char *pHeader, unsigned char *pPayload, uint32_t 
     
     if (nPayload > SMSG_MAX_MSG_WORST)
         return 5;
+    
+    if (nPayload < SMSG_MIN_PAYLOAD)
+        return 6;
     
     unsigned char civ[32];
     unsigned char sha256Hash[32];
@@ -3512,7 +3568,7 @@ int SecureMspinkcrypt(SecureMessage& smsg, std::string& addressFrom, std::string
             return 8;
         };
         
-        memcpy(&vchPayload[9], pMsgData, lenMsgData);
+        memcpy(vchPayload.data() + 9, pMsgData, lenMsgData);
         
         vchPayload[0] = 250; // id as anonymous message
         // -- next 4 bytes are unused - there to ensure encrypted payload always > 8 bytes
@@ -3525,7 +3581,7 @@ int SecureMspinkcrypt(SecureMessage& smsg, std::string& addressFrom, std::string
             printf("vchPayload.resize %u threw: %s.\n", SMSG_PL_HDR_LEN + lenMsgData, e.what());
             return 8;
         };
-        memcpy(&vchPayload[SMSG_PL_HDR_LEN], pMsgData, lenMsgData);
+        memcpy(vchPayload.data() + SMSG_PL_HDR_LEN, pMsgData, lenMsgData);
         // -- compact signature proves ownership of from address and allows the public key to be recovered, recipient can always reply.
         if (!pwalletMain->GetKey(ckidFrom, keyFrom))
         {
@@ -3799,6 +3855,13 @@ int SecureMsgDecrypt(bool fTestOnly, std::string& address, unsigned char *pHeade
         return 2;
     };
     
+    if (nPayload < SMSG_MIN_PAYLOAD
+        || nPayload > SMSG_MAX_MSG_WORST)
+    {
+        printf("Payload length %u is out of range.\n", nPayload);
+        return 1;
+    };
+    
     
     
     // -- Fetch private key k, used to decrypt
@@ -3917,20 +3980,44 @@ int SecureMsgDecrypt(bool fTestOnly, std::string& address, unsigned char *pHeade
     uint32_t lenData;
     uint32_t lenPlain;
     
+    if (vchPayload.empty())
+    {
+        printf("Error: decrypted payload is empty.\n");
+        return 1;
+    };
+    
     unsigned char* pMsgData;
     bool fFromAnonymous;
     if ((uint32_t)vchPayload[0] == 250)
     {
         fFromAnonymous = true;
+        if (vchPayload.size() < 9)
+        {
+            printf("Error: decrypted payload is shorter than its header.\n");
+            return 1;
+        };
         lenData = vchPayload.size() - (9);
         memcpy(&lenPlain, &vchPayload[5], 4);
-        pMsgData = &vchPayload[9];
+        pMsgData = vchPayload.data() + 9;
     } else
     {
         fFromAnonymous = false;
+        if (vchPayload.size() < SMSG_PL_HDR_LEN)
+        {
+            printf("Error: decrypted payload is shorter than its header.\n");
+            return 1;
+        };
         lenData = vchPayload.size() - (SMSG_PL_HDR_LEN);
         memcpy(&lenPlain, &vchPayload[1+20+65], 4);
-        pMsgData = &vchPayload[SMSG_PL_HDR_LEN];
+        pMsgData = vchPayload.data() + SMSG_PL_HDR_LEN;
+    };
+    
+    // -- a message is at most SMSG_MAX_MSG_BYTES; an uncompressed one is all in the payload
+    if (lenPlain > SMSG_MAX_MSG_BYTES
+        || (lenPlain <= 128 && lenPlain > lenData))
+    {
+        printf("Error: message length %u does not fit the payload.\n", lenPlain);
+        return 1;
     };
     
     try {

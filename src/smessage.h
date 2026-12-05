@@ -26,6 +26,7 @@ const unsigned int SMSG_TIME_IGNORE     = 90;                // seconds that a p
 
 
 const unsigned int SMSG_MAX_MSG_BYTES   = 4096;              // the user input part
+const unsigned int SMSG_MIN_PAYLOAD     = 16;                // one AES block, the shortest payload a sender builds
 
 // max size of payload worst case compression
 const unsigned int SMSG_MAX_MSG_WORST = LZ4_COMPRESSBOUND(SMSG_MAX_MSG_BYTES+SMSG_PL_HDR_LEN);
