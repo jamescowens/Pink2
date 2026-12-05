@@ -13,6 +13,8 @@
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/variant/get.hpp>
 #include <boost/algorithm/string.hpp>
+#include <boost/filesystem.hpp>
+#include <boost/filesystem/fstream.hpp>
 
 #define printf OutputDebugStringF
 
@@ -61,10 +63,17 @@ std::string static EncodeDumpTime(int64_t nTime) {
     return DateTimeStrFormat("%Y-%m-%dT%H:%M:%SZ", nTime);
 }
 
+// Letters, digits and a few punctuation marks are written as they are, and
+// every other byte as %XX. DecodeDumpString reads any %XX.
+static bool IsPlainDumpChar(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '-' || c == '_' || c == '.' || c == ',' || c == ':' || c == '@' || c == '+' || c == '/';
+}
+
 std::string static EncodeDumpString(const std::string &str) {
     std::stringstream ret;
     BOOST_FOREACH(unsigned char c, str) {
-        if (c <= 32 || c >= 128 || c == '%') {
+        if (!IsPlainDumpChar(c)) {
             ret << '%' << HexStr(&c, &c + 1);
         } else {
             ret << c;
@@ -72,6 +81,66 @@ std::string static EncodeDumpString(const std::string &str) {
     }
     return ret.str();
 }
+
+// A file name without a directory is in the data directory.
+static boost::filesystem::path DumpFilePath(const std::string& strName)
+{
+    boost::filesystem::path path(strName);
+    if (path.parent_path().empty())
+        path = GetDataDir() / path;
+    return path;
+}
+
+namespace {
+
+// Holds the open dump file. Unless Keep() is called, the destructor deletes
+// it (a regular file only), so no partial dump remains.
+class DumpWriter
+{
+public:
+    DumpWriter(FILE* fileIn, const boost::filesystem::path& pathIn) : file(fileIn), path(pathIn), fOk(true), fKeep(false) {}
+
+    ~DumpWriter()
+    {
+        if (file)
+            fclose(file);
+        if (fKeep)
+            return;
+        try {
+            if (boost::filesystem::is_regular_file(boost::filesystem::symlink_status(path)))
+                boost::filesystem::remove(path);
+        } catch (const std::exception&) {
+        }
+    }
+
+    DumpWriter(const DumpWriter&) = delete;
+    DumpWriter& operator=(const DumpWriter&) = delete;
+
+    // After a failed write, later writes are skipped.
+    void Write(const std::string& str)
+    {
+        if (fOk && !str.empty())
+            fOk = fwrite(str.data(), 1, str.size(), file) == str.size();
+    }
+
+    // Returns true only if every write and the final fclose succeeded.
+    bool Close()
+    {
+        bool fClosed = fclose(file) == 0;
+        file = NULL;
+        return fOk && fClosed;
+    }
+
+    void Keep() { fKeep = true; }
+
+private:
+    FILE* file;
+    boost::filesystem::path path;
+    bool fOk;
+    bool fKeep;
+};
+
+} // namespace
 
 std::string DecodeDumpString(const std::string &str) {
     std::stringstream ret;
@@ -158,12 +227,13 @@ Value importwallet(const Array& params, bool fHelp)
     if (fHelp || params.size() != 1)
         throw runtime_error(
             "importwallet <filename>\n"
-            "Imports keys from a wallet dump file (see dumpwallet).");
+            "Imports keys from a wallet dump file (see dumpwallet).\n"
+            "A file name without a directory is read from the data directory.");
 
     EnsureWalletIsUnlocked();
 
-    ifstream file;
-    file.open(params[0].get_str().c_str());
+    boost::filesystem::ifstream file;
+    file.open(DumpFilePath(params[0].get_str()));
     if (!file.is_open())
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot open wallet dump file");
 
@@ -271,14 +341,22 @@ Value dumpwallet(const Array& params, bool fHelp)
     if (fHelp || params.size() != 1)
         throw runtime_error(
             "dumpwallet <filename>\n"
-            "Dumps all wallet keys in a human-readable format.");
+            "Dumps all wallet keys in a human-readable format to a new file, readable by its owner only\n"
+            "(on Windows, with the permissions of its folder).\n"
+            "A file name without a directory is written in the data directory.");
 
     EnsureWalletIsUnlocked();
 
-    ofstream file;
-    file.open(params[0].get_str().c_str());
-    if (!file.is_open())
+    boost::filesystem::path path = DumpFilePath(params[0].get_str());
+    bool fExists = false;
+    FILE* fileout = OpenNewFileForWrite(path, fExists);
+    if (!fileout)
+    {
+        if (fExists)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "A file with that name already exists; choose another name");
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot open wallet dump file");
+    }
+    DumpWriter file(fileout, path);
 
     std::map<CKeyID, int64_t> mapKeyBirth;
 
@@ -297,11 +375,11 @@ Value dumpwallet(const Array& params, bool fHelp)
     std::sort(vKeyBirth.begin(), vKeyBirth.end());
 
     // produce output
-    file << strprintf("# Wallet dump created by Pinkcoin %s (%s)\n", CLIENT_BUILD.c_str(), CLIENT_DATE.c_str());
-    file << strprintf("# * Created on %s\n", EncodeDumpTime(GetAdjustedTime()).c_str());
-    file << strprintf("# * Best block at time of backup was %i (%s),\n", nBestHeight, hashBestChain.ToString().c_str());
-    file << strprintf("#   mined on %s\n", EncodeDumpTime(pindexBest->nTime).c_str());
-    file << "\n";
+    file.Write(strprintf("# Wallet dump created by Pinkcoin %s (%s)\n", CLIENT_BUILD.c_str(), CLIENT_DATE.c_str()));
+    file.Write(strprintf("# * Created on %s\n", EncodeDumpTime(GetAdjustedTime()).c_str()));
+    file.Write(strprintf("# * Best block at time of backup was %i (%s),\n", nBestHeight, hashBestChain.ToString().c_str()));
+    file.Write(strprintf("#   mined on %s\n", EncodeDumpTime(pindexBest->nTime).c_str()));
+    file.Write("\n");
     for (std::vector<std::pair<int64_t, CKeyID> >::const_iterator it = vKeyBirth.begin(); it != vKeyBirth.end(); it++) {
         const CKeyID &keyid = it->second;
         std::string strTime = EncodeDumpTime(it->first);
@@ -312,18 +390,20 @@ Value dumpwallet(const Array& params, bool fHelp)
         if (pwalletMain->GetKey(keyid, key)) {
             if (pwalletMain->mapAddressBook.count(keyid)) {
                 CSecret secret = key.GetSecret(IsCompressed);
-                file << strprintf("%s %s label=%s # addr=%s\n", CBitcoinSecret(secret, IsCompressed).ToString().c_str(), strTime.c_str(), EncodeDumpString(pwalletMain->mapAddressBook[keyid]).c_str(), strAddr.c_str());
+                file.Write(strprintf("%s %s label=%s # addr=%s\n", CBitcoinSecret(secret, IsCompressed).ToString().c_str(), strTime.c_str(), EncodeDumpString(pwalletMain->mapAddressBook[keyid]).c_str(), strAddr.c_str()));
             } else if (setKeyPool.count(keyid)) {
                 CSecret secret = key.GetSecret(IsCompressed);
-                file << strprintf("%s %s reserve=1 # addr=%s\n", CBitcoinSecret(secret, IsCompressed).ToString().c_str(), strTime.c_str(), strAddr.c_str());
+                file.Write(strprintf("%s %s reserve=1 # addr=%s\n", CBitcoinSecret(secret, IsCompressed).ToString().c_str(), strTime.c_str(), strAddr.c_str()));
             } else {
                 CSecret secret = key.GetSecret(IsCompressed);
-                file << strprintf("%s %s change=1 # addr=%s\n", CBitcoinSecret(secret, IsCompressed).ToString().c_str(), strTime.c_str(), strAddr.c_str());
+                file.Write(strprintf("%s %s change=1 # addr=%s\n", CBitcoinSecret(secret, IsCompressed).ToString().c_str(), strTime.c_str(), strAddr.c_str()));
             }
         }
     }
-    file << "\n";
-    file << "# End of dump\n";
-    file.close();
+    file.Write("\n");
+    file.Write("# End of dump\n");
+    if (!file.Close())
+        throw JSONRPCError(RPC_WALLET_ERROR, "Cannot write wallet dump file");
+    file.Keep();
     return Value::null;
 }

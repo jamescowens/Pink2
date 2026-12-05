@@ -193,6 +193,10 @@ bool WildcardMatch(const char* psz, const char* mask);
 bool WildcardMatch(const std::string& str, const std::string& mask);
 void FileCommit(FILE *fileout);
 bool RenameOver(boost::filesystem::path src, boost::filesystem::path dest);
+/** Creates the file at path, opened for writing, with mode 0600 (on
+ *  Windows, with the permissions of its folder). Returns NULL on failure,
+ *  with fExists set if the name is already in use, even by a symbolic link. */
+FILE* OpenNewFileForWrite(const boost::filesystem::path& path, bool& fExists);
 boost::filesystem::path GetDefaultDataDir();
 const boost::filesystem::path &GetDataDir(bool fNetSpecific = true);
 boost::filesystem::path GetConfigFile();
