@@ -35,6 +35,8 @@ namespace boost {
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <stdarg.h>
+#include <errno.h>
+#include <fcntl.h>
 
 #ifdef WIN32
 #ifdef _MSC_VER
@@ -1149,6 +1151,53 @@ void FileCommit(FILE *fileout)
     _commit(_fileno(fileout));
 #else
     fsync(fileno(fileout));
+#endif
+}
+
+FILE* OpenNewFileForWrite(const boost::filesystem::path& path, bool& fExists)
+{
+    fExists = false;
+#ifdef WIN32
+    // CREATE_NEW fails if the name is already in use, even by a symbolic link:
+    // FILE_FLAG_OPEN_REPARSE_POINT keeps CreateFileW from resolving it.
+    HANDLE hFile = CreateFileW(path.wstring().c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        DWORD dwError = GetLastError();
+        fExists = (dwError == ERROR_FILE_EXISTS || dwError == ERROR_ALREADY_EXISTS);
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t) hFile, _O_WRONLY | _O_TEXT);
+    if (fd == -1)
+    {
+        CloseHandle(hFile);
+        DeleteFileW(path.wstring().c_str());
+        return NULL;
+    }
+    FILE* file = _fdopen(fd, "w");
+    if (!file)
+    {
+        _close(fd);
+        DeleteFileW(path.wstring().c_str());
+    }
+    return file;
+#else
+    // The new file gets mode 0600. O_CREAT | O_EXCL makes the open fail
+    // (EEXIST) if the name is already in use, even by a symbolic link.
+    int fd = open(path.string().c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd == -1)
+    {
+        fExists = (errno == EEXIST);
+        return NULL;
+    }
+    FILE* file = fdopen(fd, "w");
+    if (!file)
+    {
+        close(fd);
+        unlink(path.string().c_str());
+    }
+    return file;
 #endif
 }
 
