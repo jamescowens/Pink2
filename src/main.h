@@ -114,6 +114,18 @@ void RegisterWallet(CWallet* pwalletIn);
 void UnregisterWallet(CWallet* pwalletIn);
 void SyncWithWallets(const CTransaction& tx, const CBlock* pblock = NULL, bool fUpdate = false, bool fConnect = true);
 bool ProcessBlock(CNode* pfrom, CBlock* pblock);
+/** The block the proof-of-work cutoff is checked against: the block's parent
+ *  when the parent is known. */
+const CBlockIndex* GetPoWCutoffIndex(const uint256& hashPrevBlock);
+/** The height of the last proof-of-work block on mainnet. */
+static const int LAST_POW_BLOCK_HEIGHT = 954987;
+/** The hash of the last proof-of-work block on mainnet. */
+extern const uint256 hashLastPoWBlock;
+/** A proof-of-work block refused because proof of work is disabled: the main
+ *  chain holds the last proof-of-work block, or the cutoff, checked against
+ *  the block's parent when the parent is known, has passed, or the block would
+ *  be above the last proof-of-work block's height. */
+bool IsPoWBlockPastCutoff(const CBlock& block);
 bool CheckDiskSpace(uint64_t nAdditionalBytes=0);
 FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszMode="rb");
 FILE* AppendBlockFile(unsigned int& nFileRet);
@@ -145,6 +157,8 @@ unsigned int GetOrphanTxCount(const std::vector<unsigned char>& vSource);
 void ClearOrphanTx();
 bool EraseOrphanBlock(const uint256& hash);
 void ConnectOrphanBlocks(const uint256& hashParent, bool (*fnAccept)(CBlock* pblock));
+/** Accept an orphan block once its parent is known (ConnectOrphanBlocks). */
+bool AcceptOrphanBlock(CBlock* pblock);
 uint64_t GetOrphanBlocksSize();
 unsigned int GetOrphanBlocksCount();
 const CBlockIndex* GetLastBlockIndex(const CBlockIndex* pindex, bool fProofOfStake);

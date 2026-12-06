@@ -1429,8 +1429,11 @@ void ConnectOrphanBlocks(const uint256& hashParent, bool (*fnAccept)(CBlock* pbl
     }
 }
 
-static bool AcceptOrphanBlock(CBlock* pblock)
+bool AcceptOrphanBlock(CBlock* pblock)
 {
+    // The proof-of-work cutoff is checked against the block's parent, which is known here
+    if (IsPoWBlockPastCutoff(*pblock))
+        return error("AcceptOrphanBlock() : proof-of-work block %s after proof of work was disabled", pblock->GetHash(true).ToString().c_str());
     return pblock->AcceptBlock();
 }
 
@@ -3015,6 +3018,45 @@ uint256 CBlockIndex::GetBlockTrust(bool isNew) const
     return ((CBigNum(1)<<256) / (bnTarget+1)).getuint256();
 }
 
+// The block the proof-of-work cutoff is checked against: the block's parent
+// when the parent is known.
+const CBlockIndex* GetPoWCutoffIndex(const uint256& hashPrevBlock)
+{
+    AssertLockHeld(cs_main);
+    map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashPrevBlock);
+    return mi != mapBlockIndex.end() ? mi->second : pindexBest;
+}
+
+const uint256 hashLastPoWBlock("0x0000000000025879689044d77660eae84f5e0cedda0af152c2e85e36f640df56");
+
+// True if the last proof-of-work block is in the main chain
+static bool IsLastPoWBlockInMainChain()
+{
+    AssertLockHeld(cs_main);
+    if (nBestHeight < LAST_POW_BLOCK_HEIGHT)
+        return false;
+    map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashLastPoWBlock);
+    return mi != mapBlockIndex.end() && mi->second->IsInMainChain();
+}
+
+// A proof-of-work block refused because proof of work is disabled (nTimeV231).
+// A node whose main chain holds the last proof-of-work block refuses every
+// one; otherwise the proof-of-work cutoff is checked against the block's
+// parent when the parent is known (GetPoWCutoffIndex), and no block above the
+// last proof-of-work block's height is taken.
+bool IsPoWBlockPastCutoff(const CBlock& block)
+{
+    AssertLockHeld(cs_main);
+    if (!block.IsProofOfWork())
+        return false;
+    if (fTestNet)
+        return pindexBest->nTime > nTimeV231;
+    if (IsLastPoWBlockInMainChain())
+        return true;
+    const CBlockIndex* pindexCutoff = GetPoWCutoffIndex(block.hashPrevBlock);
+    return pindexCutoff->nTime > nTimeV231 || pindexCutoff->nHeight >= LAST_POW_BLOCK_HEIGHT;
+}
+
 bool ProcessBlock(CNode* pfrom, CBlock* pblock)
 {
     AssertLockHeld(cs_main);
@@ -3030,7 +3072,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     if (mapOrphanBlocks.count(hash))
         return fPrint ? error("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str()) : false;
 
-    if (pindexBest->nTime > nTimeV231 && pblock->IsProofOfWork())
+    if (IsPoWBlockPastCutoff(*pblock))
         return fPrint ? error("ProcessBlock() : Received POW Block. Proof-of-work was disabled on Friday August 9, 2019 12:00:00 AM UTC. \n") : false;
 
     // ppcoin: check proof-of-stake
