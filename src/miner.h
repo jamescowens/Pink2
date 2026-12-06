@@ -82,7 +82,7 @@ private:
    kernel at the seconds nLast down to nFirst; the first hit sets nTimeRet and returns
    true. A coin whose block time plus nStakeMinAge is after nNow - STAKE_SEARCH_SECONDS
    is not searched. Requires cs_main. */
-bool SearchStakeKernel(unsigned int nBits, const CStakeTxSource& source, const CTransaction& txPrev, const COutPoint& prevout, int64_t nFirst, int64_t nLast, int64_t nNow, unsigned int& nTimeRet);
+bool SearchStakeKernel(const CBlockIndex* pindexPrev, unsigned int nBits, const CStakeTxSource& source, const CTransaction& txPrev, const COutPoint& prevout, int64_t nFirst, int64_t nLast, int64_t nNow, unsigned int& nTimeRet);
 
 /* Search the coins in order for the first stake kernel in [nFirst, nLast] that a key
    in wallet can sign for, as a pay-to-public-key or pay-to-address output. Takes

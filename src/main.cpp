@@ -1511,13 +1511,18 @@ int64_t GetProofOfWorkReward(int nHeight, int64_t nFees)
     return nSubsidy + nFees;
 }
 
+bool IsPoWDisabledForChildOf(const CBlockIndex* pindexPrev)
+{
+    return pindexPrev && pindexPrev->nTime > nTimeV231;
+}
+
 // miner's coin stake reward based on coin age spent (coin-days)
-int64_t GetProofOfStakeReward(int64_t nCoinAge, int64_t nFees, int nHeight, unsigned int nTime)
+int64_t GetProofOfStakeReward(const CBlockIndex* pindexPrev, int64_t nCoinAge, int64_t nFees, int nHeight, unsigned int nTime)
 {
     int64_t nSubsidy = 0;
     int64_t nHalving = 0;
 
-    bool fDisablePOW = pindexBest->nTime > nTimeV231;
+    bool fDisablePOW = IsPoWDisabledForChildOf(pindexPrev);
 
     if (nHeight >= 16240)
     {
@@ -1669,7 +1674,7 @@ unsigned int GetNextTargetRequiredV1(const CBlockIndex* pindexLast, bool fProofO
                 fFlashFlip = true;
         }
         else {
-            nTS = (pindexBest->nTime > nTimeV231) ? nTargetSpacing : nTargetSpacing_Staking;
+            nTS = IsPoWDisabledForChildOf(pindexLast) ? nTargetSpacing : nTargetSpacing_Staking;
             if (IsFlashStake(pindexPrev->nTime))
                 fFlashFlip = true;
         }
@@ -1742,7 +1747,7 @@ unsigned int GetNextTargetRequiredV2(const CBlockIndex* pindexLast, bool fProofO
         }
         else {
             bnTargetLimit = bnProofOfStakeLimit;
-            nTS = (pindexBest->nTime > nTimeV231) ? nTargetSpacing : nTargetSpacing_Staking;
+            nTS = IsPoWDisabledForChildOf(pindexLast) ? nTargetSpacing : nTargetSpacing_Staking;
         }
 
         // Gets two previous same algorithm (PoS or FPoS) blocks.
@@ -2264,7 +2269,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
         if (!vtx[1].GetCoinAge(txdb, nCoinAge))
             return error("ConnectBlock() : %s unable to get coin age for coinstake", vtx[1].GetHash().ToString().substr(0,10).c_str());
 
-        int64_t nCalculatedStakeReward = GetProofOfStakeReward(nCoinAge, nFees, pindex->nHeight, pindex->nTime);
+        int64_t nCalculatedStakeReward = GetProofOfStakeReward(pindex->pprev, nCoinAge, nFees, pindex->nHeight, pindex->nTime);
 
         if (nStakeReward > nCalculatedStakeReward)
             return DoS(100, error("ConnectBlock() : coinstake pays too much(actual=%" PRId64 " vs calculated=%" PRId64 ")", nStakeReward, nCalculatedStakeReward));
@@ -2867,7 +2872,7 @@ bool CBlock::AcceptBlock()
     if (IsProofOfStake())
     {
         uint256 targetProofOfStake;
-        if (!CheckProofOfStake(vtx[1], nBits, hashProof, targetProofOfStake))
+        if (!CheckProofOfStake(pindexPrev, vtx[1], nBits, hashProof, targetProofOfStake))
         {
             printf("WARNING: AcceptBlock(): check proof-of-stake failed for block %s\n", hash.ToString().c_str());
             return false; // do not error here as we expect this during initial block download
