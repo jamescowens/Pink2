@@ -2944,7 +2944,7 @@ void GetModTrust(CBigNum &bnStakeTrust, CBigNum &bnTarget, CBlockIndex *pindexBa
 
     // If this block is more than 10 minutes older than our current best block and is building on a block deeper
     // in our chain than our previous best block then we're going to treat it like it's difficulty was 10x easier.
-    if (isNew && pindexBest && pindexBase->nHeight < pindexBest->pprev->nHeight && nBlockTime < pindexBest->nTime - 600)
+    if (isNew && pindexBest && pindexBest->pprev && pindexBase->nHeight < pindexBest->pprev->nHeight && nBlockTime < pindexBest->nTime - 600)
         bnTarget = bnTarget * 10;
 
     if (isPos)
@@ -2964,11 +2964,12 @@ void GetModTrust(CBigNum &bnStakeTrust, CBigNum &bnTarget, CBlockIndex *pindexBa
 
             nBaseStakeTrustHeight = pindexBase->nHeight;
 
-            for (int i = 0; i < 1024; i++)
+            // On a chain shorter than the window the walk stops at genesis.
+            for (int i = 0; i < 1024 && pindexBase; i++)
                 pindexBase = pindexBase->pprev;
 
             unsigned int nBestBits = 0;
-            for (int i = 0; i < 1024; i++)
+            for (int i = 0; i < 1024 && pindexBase; i++)
             {
                 if (pindexBase->nBits < nBestBits || nBestBits == 0)
                     nBestBits = pindexBase->nBits;
