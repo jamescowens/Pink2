@@ -577,9 +577,15 @@ bool CheckStake(CBlock* pblock, CWallet& wallet)
     if(!pblock->IsProofOfStake())
         return error("CheckStake() : %s is not a proof-of-stake block", hashBlock.GetHex().c_str());
 
-    // verify hash target and signature of coinstake tx
-    if (!CheckProofOfStake(pblock->vtx[1], pblock->nBits, proofHash, hashTarget))
-        return error("CheckStake() : proof-of-stake checking failed");
+    // verify hash target and signature of coinstake tx, for the block's parent
+    {
+        LOCK(cs_main);
+        map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(pblock->hashPrevBlock);
+        if (mi == mapBlockIndex.end())
+            return error("CheckStake() : parent of %s not found", hashBlock.GetHex().c_str());
+        if (!CheckProofOfStake(mi->second, pblock->vtx[1], pblock->nBits, proofHash, hashTarget))
+            return error("CheckStake() : proof-of-stake checking failed");
+    }
 
     //// debug print
     printf("CheckStake() : new proof-of-stake block found  \n  hash: %s \nproofhash: %s  \ntarget: %s\n", hashBlock.GetHex().c_str(), proofHash.GetHex().c_str(), hashTarget.GetHex().c_str());
@@ -891,7 +897,7 @@ const CStakeTxSource* CStakeTxSourceCache::Find(const uint256& hashTx) const
     return it == mapSource.end() ? NULL : &it->second;
 }
 
-bool SearchStakeKernel(unsigned int nBits, const CStakeTxSource& source, const CTransaction& txPrev, const COutPoint& prevout, int64_t nFirst, int64_t nLast, int64_t nNow, unsigned int& nTimeRet)
+bool SearchStakeKernel(const CBlockIndex* pindexPrev, unsigned int nBits, const CStakeTxSource& source, const CTransaction& txPrev, const COutPoint& prevout, int64_t nFirst, int64_t nLast, int64_t nNow, unsigned int& nTimeRet)
 {
     AssertLockHeld(cs_main);
 
@@ -902,7 +908,7 @@ bool SearchStakeKernel(unsigned int nBits, const CStakeTxSource& source, const C
     for (int64_t t = nLast; t >= nFirst; t--)
     {
         uint256 hashProofOfStake = 0, targetProofOfStake = 0;
-        if (CheckStakeKernelHash(nBits, source.hashBlock, source.nTimeBlock, source.nTxOffset, txPrev, prevout, (unsigned int)t, hashProofOfStake, targetProofOfStake))
+        if (CheckStakeKernelHash(pindexPrev, nBits, source.hashBlock, source.nTimeBlock, source.nTxOffset, txPrev, prevout, (unsigned int)t, hashProofOfStake, targetProofOfStake))
         {
             nTimeRet = (unsigned int)t;
             return true;
@@ -939,7 +945,7 @@ bool FindStakeKernel(const StakeCoins& vCoins, const CStakeTxSourceCache& cache,
             const CWalletTx* pwtx = coin.pwtx;
             const unsigned int nOut = coin.nOut;
             unsigned int nTime = 0;
-            if (!SearchStakeKernel(nBits, *pSource, *pwtx, COutPoint(coin.hashTx, nOut), nFirst, nLast, nNow, nTime))
+            if (!SearchStakeKernel(pindexPrev, nBits, *pSource, *pwtx, COutPoint(coin.hashTx, nOut), nFirst, nLast, nNow, nTime))
                 continue;
             if (fPrint)
                 printf("FindStakeKernel : kernel found\n");

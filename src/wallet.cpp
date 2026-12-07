@@ -2625,7 +2625,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
             // Search nSearchInterval seconds back up to nMaxStakeSearchInterval
             uint256 hashProofOfStake = 0, targetProofOfStake = 0;
             COutPoint prevoutStake = COutPoint(pcoin.first->GetHash(), pcoin.second);
-            if (CheckStakeKernelHash(nBits, block, txindex.pos.nTxPos - txindex.pos.nBlockPos, *pcoin.first, prevoutStake, txNew.nTime - n, hashProofOfStake, targetProofOfStake))
+            if (CheckStakeKernelHash(pindexBest, nBits, block, txindex.pos.nTxPos - txindex.pos.nBlockPos, *pcoin.first, prevoutStake, txNew.nTime - n, hashProofOfStake, targetProofOfStake))
             {
                 // Found a kernel
                 if (fDebug && GetBoolArg("-printcoinstake"))
@@ -2690,7 +2690,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
 				CTxDB txdb("r");
 				if (txNew.GetCoinAge(txdb, nCoinAge))
 				{
-                    int64_t nTotalSize = pcoin.first->vout[pcoin.second].nValue + GetProofOfStakeReward(nCoinAge, 0, pindexBest->nHeight + 1, txNew.nTime);
+                    int64_t nTotalSize = pcoin.first->vout[pcoin.second].nValue + GetProofOfStakeReward(pindexBest, nCoinAge, 0, pindexBest->nHeight + 1, txNew.nTime);
                     if (nTotalSize > nSplitThreshold * COIN)
 						txNew.vout.push_back(CTxOut(0, scriptPubKeyOut)); //split stake
 				}
@@ -2754,7 +2754,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
         if (!txNew.GetCoinAge(txdb, nCoinAge))
             return error("CreateCoinStake : failed to calculate coin age");
 
-        nReward = GetProofOfStakeReward(nCoinAge, nFees, pindexBest->nHeight + 1, txNew.nTime);
+        nReward = GetProofOfStakeReward(pindexBest, nCoinAge, nFees, pindexBest->nHeight + 1, txNew.nTime);
         if (nReward <= 0 && pindexBest->nHeight > 16240)
             return false;
 
@@ -2837,7 +2837,7 @@ bool CWallet::BeginCoinStake(const CStakeKernel& kernel, const StakeCoins& vCoin
     CTxDB txdb("r");
     if (txNew.GetCoinAge(txdb, nCoinAge))
     {
-        int64_t nTotalSize = kernel.pwtx->vout[kernel.nOut].nValue + GetProofOfStakeReward(nCoinAge, 0, pindexBest->nHeight + 1, txNew.nTime);
+        int64_t nTotalSize = kernel.pwtx->vout[kernel.nOut].nValue + GetProofOfStakeReward(pindexBest, nCoinAge, 0, pindexBest->nHeight + 1, txNew.nTime);
         if (nTotalSize > nSplitThreshold * COIN)
             txNew.vout.push_back(CTxOut(0, kernel.scriptPubKeyOut)); //split stake
     }
@@ -2910,7 +2910,7 @@ bool CWallet::FinishCoinStake(int64_t nFees, int64_t nCredit, const std::vector<
         if (!txNew.GetCoinAge(txdb, nCoinAge))
             return error("FinishCoinStake : failed to calculate coin age");
 
-        nReward = GetProofOfStakeReward(nCoinAge, nFees, nHeight, txNew.nTime);
+        nReward = GetProofOfStakeReward(pindexBest, nCoinAge, nFees, nHeight, txNew.nTime);
         if (nReward <= 0 && nHeight - 1 > 16240)
             return false;
     }

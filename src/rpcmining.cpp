@@ -55,7 +55,7 @@ Value getmininginfo(const Array& params, bool fHelp)
     Object obj, obj_staking_info, obj_staking_weight, obj_diff;
 
     obj.push_back(Pair("blocks", (int)nBestHeight));
-    obj.push_back(Pair("next-block-value-pos", ValueFromAmount(GetProofOfStakeReward(0, 0, nBestHeight+1, 0))));
+    obj.push_back(Pair("next-block-value-pos", ValueFromAmount(GetProofOfStakeReward(pindexBest, 0, 0, nBestHeight+1, 0))));
     if(!is_pow_disabled)
         obj.push_back(Pair("next-block-value-pow", ValueFromAmount(GetProofOfWorkReward(nBestHeight+1, 0))));
     obj.push_back(Pair("last-block-size", (uint64_t)nLastBlockSize));

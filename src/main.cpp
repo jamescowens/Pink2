@@ -1429,8 +1429,11 @@ void ConnectOrphanBlocks(const uint256& hashParent, bool (*fnAccept)(CBlock* pbl
     }
 }
 
-static bool AcceptOrphanBlock(CBlock* pblock)
+bool AcceptOrphanBlock(CBlock* pblock)
 {
+    // The proof-of-work cutoff is checked against the block's parent, which is known here
+    if (IsPoWBlockPastCutoff(*pblock))
+        return error("AcceptOrphanBlock() : proof-of-work block %s after proof of work was disabled", pblock->GetHash(true).ToString().c_str());
     return pblock->AcceptBlock();
 }
 
@@ -1508,13 +1511,18 @@ int64_t GetProofOfWorkReward(int nHeight, int64_t nFees)
     return nSubsidy + nFees;
 }
 
+bool IsPoWDisabledForChildOf(const CBlockIndex* pindexPrev)
+{
+    return pindexPrev && pindexPrev->nTime > nTimeV231;
+}
+
 // miner's coin stake reward based on coin age spent (coin-days)
-int64_t GetProofOfStakeReward(int64_t nCoinAge, int64_t nFees, int nHeight, unsigned int nTime)
+int64_t GetProofOfStakeReward(const CBlockIndex* pindexPrev, int64_t nCoinAge, int64_t nFees, int nHeight, unsigned int nTime)
 {
     int64_t nSubsidy = 0;
     int64_t nHalving = 0;
 
-    bool fDisablePOW = pindexBest->nTime > nTimeV231;
+    bool fDisablePOW = IsPoWDisabledForChildOf(pindexPrev);
 
     if (nHeight >= 16240)
     {
@@ -1666,7 +1674,7 @@ unsigned int GetNextTargetRequiredV1(const CBlockIndex* pindexLast, bool fProofO
                 fFlashFlip = true;
         }
         else {
-            nTS = (pindexBest->nTime > nTimeV231) ? nTargetSpacing : nTargetSpacing_Staking;
+            nTS = IsPoWDisabledForChildOf(pindexLast) ? nTargetSpacing : nTargetSpacing_Staking;
             if (IsFlashStake(pindexPrev->nTime))
                 fFlashFlip = true;
         }
@@ -1739,7 +1747,7 @@ unsigned int GetNextTargetRequiredV2(const CBlockIndex* pindexLast, bool fProofO
         }
         else {
             bnTargetLimit = bnProofOfStakeLimit;
-            nTS = (pindexBest->nTime > nTimeV231) ? nTargetSpacing : nTargetSpacing_Staking;
+            nTS = IsPoWDisabledForChildOf(pindexLast) ? nTargetSpacing : nTargetSpacing_Staking;
         }
 
         // Gets two previous same algorithm (PoS or FPoS) blocks.
@@ -2261,7 +2269,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
         if (!vtx[1].GetCoinAge(txdb, nCoinAge))
             return error("ConnectBlock() : %s unable to get coin age for coinstake", vtx[1].GetHash().ToString().substr(0,10).c_str());
 
-        int64_t nCalculatedStakeReward = GetProofOfStakeReward(nCoinAge, nFees, pindex->nHeight, pindex->nTime);
+        int64_t nCalculatedStakeReward = GetProofOfStakeReward(pindex->pprev, nCoinAge, nFees, pindex->nHeight, pindex->nTime);
 
         if (nStakeReward > nCalculatedStakeReward)
             return DoS(100, error("ConnectBlock() : coinstake pays too much(actual=%" PRId64 " vs calculated=%" PRId64 ")", nStakeReward, nCalculatedStakeReward));
@@ -2864,7 +2872,7 @@ bool CBlock::AcceptBlock()
     if (IsProofOfStake())
     {
         uint256 targetProofOfStake;
-        if (!CheckProofOfStake(vtx[1], nBits, hashProof, targetProofOfStake))
+        if (!CheckProofOfStake(pindexPrev, vtx[1], nBits, hashProof, targetProofOfStake))
         {
             printf("WARNING: AcceptBlock(): check proof-of-stake failed for block %s\n", hash.ToString().c_str());
             return false; // do not error here as we expect this during initial block download
@@ -2944,7 +2952,7 @@ void GetModTrust(CBigNum &bnStakeTrust, CBigNum &bnTarget, CBlockIndex *pindexBa
 
     // If this block is more than 10 minutes older than our current best block and is building on a block deeper
     // in our chain than our previous best block then we're going to treat it like it's difficulty was 10x easier.
-    if (isNew && pindexBest && pindexBase->nHeight < pindexBest->pprev->nHeight && nBlockTime < pindexBest->nTime - 600)
+    if (isNew && pindexBest && pindexBest->pprev && pindexBase->nHeight < pindexBest->pprev->nHeight && nBlockTime < pindexBest->nTime - 600)
         bnTarget = bnTarget * 10;
 
     if (isPos)
@@ -2964,11 +2972,12 @@ void GetModTrust(CBigNum &bnStakeTrust, CBigNum &bnTarget, CBlockIndex *pindexBa
 
             nBaseStakeTrustHeight = pindexBase->nHeight;
 
-            for (int i = 0; i < 1024; i++)
+            // On a chain shorter than the window the walk stops at genesis.
+            for (int i = 0; i < 1024 && pindexBase; i++)
                 pindexBase = pindexBase->pprev;
 
             unsigned int nBestBits = 0;
-            for (int i = 0; i < 1024; i++)
+            for (int i = 0; i < 1024 && pindexBase; i++)
             {
                 if (pindexBase->nBits < nBestBits || nBestBits == 0)
                     nBestBits = pindexBase->nBits;
@@ -3014,6 +3023,45 @@ uint256 CBlockIndex::GetBlockTrust(bool isNew) const
     return ((CBigNum(1)<<256) / (bnTarget+1)).getuint256();
 }
 
+// The block the proof-of-work cutoff is checked against: the block's parent
+// when the parent is known.
+const CBlockIndex* GetPoWCutoffIndex(const uint256& hashPrevBlock)
+{
+    AssertLockHeld(cs_main);
+    map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashPrevBlock);
+    return mi != mapBlockIndex.end() ? mi->second : pindexBest;
+}
+
+const uint256 hashLastPoWBlock("0x0000000000025879689044d77660eae84f5e0cedda0af152c2e85e36f640df56");
+
+// True if the last proof-of-work block is in the main chain
+static bool IsLastPoWBlockInMainChain()
+{
+    AssertLockHeld(cs_main);
+    if (nBestHeight < LAST_POW_BLOCK_HEIGHT)
+        return false;
+    map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashLastPoWBlock);
+    return mi != mapBlockIndex.end() && mi->second->IsInMainChain();
+}
+
+// A proof-of-work block refused because proof of work is disabled (nTimeV231).
+// A node whose main chain holds the last proof-of-work block refuses every
+// one; otherwise the proof-of-work cutoff is checked against the block's
+// parent when the parent is known (GetPoWCutoffIndex), and no block above the
+// last proof-of-work block's height is taken.
+bool IsPoWBlockPastCutoff(const CBlock& block)
+{
+    AssertLockHeld(cs_main);
+    if (!block.IsProofOfWork())
+        return false;
+    if (fTestNet)
+        return pindexBest->nTime > nTimeV231;
+    if (IsLastPoWBlockInMainChain())
+        return true;
+    const CBlockIndex* pindexCutoff = GetPoWCutoffIndex(block.hashPrevBlock);
+    return pindexCutoff->nTime > nTimeV231 || pindexCutoff->nHeight >= LAST_POW_BLOCK_HEIGHT;
+}
+
 bool ProcessBlock(CNode* pfrom, CBlock* pblock)
 {
     AssertLockHeld(cs_main);
@@ -3029,7 +3077,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     if (mapOrphanBlocks.count(hash))
         return fPrint ? error("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str()) : false;
 
-    if (pindexBest->nTime > nTimeV231 && pblock->IsProofOfWork())
+    if (IsPoWBlockPastCutoff(*pblock))
         return fPrint ? error("ProcessBlock() : Received POW Block. Proof-of-work was disabled on Friday August 9, 2019 12:00:00 AM UTC. \n") : false;
 
     // ppcoin: check proof-of-stake
